@@ -1,5 +1,5 @@
 """
-Page Object Model (POM) package for CampusPilot browser automation.
+Page Object Model (POM) package for JARVIS browser automation.
 
 Provides reusable semantic page objects:
 - BasePage: Core Playwright locators and common actions

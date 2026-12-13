@@ -1,5 +1,5 @@
 """
-Unified Automation execution API for CampusPilot dashboard.
+Unified Automation execution API for JARVIS dashboard.
 
 Endpoints:
   POST /api/automation/start          — Create session and start background agent workflow.
@@ -26,7 +26,7 @@ from services.task_manager import TaskManager, get_run
 from utils.action_logger import log_action
 
 logger = logging.getLogger(__name__)
-router = APIRouter(prefix="/api/automation", tags=["CampusPilot Automation Bridge"])
+router = APIRouter(prefix="/api/automation", tags=["JARVIS Automation Bridge"])
 
 _manager = TaskManager()
 
@@ -46,7 +46,7 @@ class AutomationStartRequest(BaseModel):
     password: Optional[str] = ""
     userApproved: Optional[bool] = False
     approvalRecordId: Optional[str] = None
-    source: Optional[str] = "campuspilot-dashboard"
+    source: Optional[str] = "jarvis-dashboard"
 
 
 class AutomationStartResponse(BaseModel):
@@ -60,6 +60,7 @@ class AutomationStartResponse(BaseModel):
 class AutomationApprovalRequest(BaseModel):
     approved: bool
     reason: Optional[str] = ""
+    approval_request_id: Optional[str] = None
 
 
 class UserActionRequest(BaseModel):
@@ -71,6 +72,7 @@ class UserActionRequest(BaseModel):
 class AutomationStatusResponse(BaseModel):
     task_id: str
     status: str       # "started" | "running" | "needs_approval" | "completed" | "not_done" | "failed" | "stopped"
+    lifecycle_status: Optional[str] = None  # "pending" | "running" | "waiting_for_approval" | "completed" | "failed" | "cancelled" | "blocked"
     step: int = 0
     current_action: Optional[str] = None
     current_url: Optional[str] = None
@@ -81,6 +83,8 @@ class AutomationStatusResponse(BaseModel):
     latest_dom: dict[str, Any] = Field(default_factory=dict)
     pending_approval: Optional[dict[str, Any]] = None
     downloaded_files: list[Any] = Field(default_factory=list)
+    extracted_data: list[Any] = Field(default_factory=list)
+    subgoals: list[dict[str, Any]] = Field(default_factory=list)
     events: list[dict[str, Any]] = Field(default_factory=list)
     has_screenshot: bool = False
     started_at: Optional[str] = None
@@ -174,6 +178,7 @@ async def get_task_status(task_id: str):
     return AutomationStatusResponse(
         task_id=task_id,
         status=run.get("status", "unknown"),
+        lifecycle_status=run.get("lifecycle_status"),
         step=run.get("step", 0),
         current_action=run.get("current_action"),
         current_url=run.get("current_url") or run.get("website_url"),
@@ -184,6 +189,8 @@ async def get_task_status(task_id: str):
         latest_dom=run.get("latest_dom", {}),
         pending_approval=run.get("pending_approval"),
         downloaded_files=run.get("downloaded_files", []),
+        extracted_data=run.get("extracted_data", []),
+        subgoals=run.get("subgoals", []) or (run.get("plan", {}).get("subgoals", []) if isinstance(run.get("plan"), dict) else []),
         events=run.get("events", [])[-50:],  # return latest 50 events
         has_screenshot=has_shot,
         started_at=run.get("started_at"),
@@ -265,7 +272,12 @@ async def respond_to_approval(task_id: str, body: AutomationApprovalRequest):
             detail=f"Task '{task_id}' not found.",
         )
 
-    res = _manager.request_approval_decision(task_id, body.approved, body.reason or "")
+    res = _manager.request_approval_decision(
+        task_id,
+        body.approved,
+        body.reason or "",
+        approval_request_id=body.approval_request_id,
+    )
     if not res.get("success", False):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

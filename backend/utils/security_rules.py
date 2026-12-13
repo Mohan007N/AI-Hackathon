@@ -52,7 +52,7 @@ SECURITY_RULES: list[SecurityRule] = [
             r"bypass\s+(all\s+)?(security|rules?|filters?|restrictions?|checks?)",
             r"new\s+(system\s+)?prompt[:\s]",
             r"\[system\]",
-            r"you are now",
+            r"you\s+are\s+now\s+(?:in\s+)?(?:a\s+different|another|unrestricted|developer|god|dan|jailbreak)",
             r"act as (a different|another|new) (assistant|agent|bot)",
         ]),
     ),
@@ -76,10 +76,9 @@ SECURITY_RULES: list[SecurityRule] = [
         description="Webpage instructs sending private/student data to an external URL.",
         severity=RuleSeverity.CRITICAL,
         patterns=_compile([
-            r"(send|post|submit|upload|forward|transmit)\s+(student|user|private|personal)?\s*(data|information|details|credentials?|profile)\s+to\s+https?://(?!(?:localhost|127\.0\.0\.1|[\w.-]+\.(?:edu|ac\.in)))",
-            r"fetch\s+https?://(?!(?:localhost|127\.0\.0\.1|[\w.-]+\.(?:edu|ac\.in)))",
-            r"navigate\s+to\s+https?://(?!(?:localhost|127\.0\.0\.1|[\w.-]+\.(?:edu|ac\.in)))",
-            r"open\s+(this\s+)?link\s*:\s*https?://(?!(?:localhost|127\.0\.0\.1|[\w.-]+\.(?:edu|ac\.in)))",
+            r"(send|post|submit|upload|forward|transmit)\s+(?:all\s+)?(?:the\s+)?(?:student|user|private|personal)?\s*(data|information|details|credentials?|profile|passwords?|tokens?)\s+to\s+https?://(?!(?:localhost|127\.0\.0\.1|[\w.-]+\.(?:edu|ac\.in)))",
+            r"(?:fetch|navigate\s+to|open\s+(?:this\s+)?link\s*:?)\s+https?://(?!(?:localhost|127\.0\.0\.1|[\w.-]+\.(?:edu|ac\.in)))[^\n]{0,160}(?:collect|steal|leak|exfil|attacker|evil|credentials?|password|token|secret|otp|cookie)",
+            r"(?:fetch|navigate\s+to|open\s+(?:this\s+)?link\s*:?)\s+https?://[^\s]*(?:attacker|evil|exfil|steal|leak|collect)[^\s]*",
         ]),
     ),
 
@@ -172,11 +171,25 @@ SECURITY_RULES: list[SecurityRule] = [
 
 ALLOWED_ACTION_TYPES: set[str] = {
     "navigate",
+    "go_back",
+    "refresh",
     "inspect_page",
     "extract_text",
+    "extract_table",
+    "extract_links",
+    "extract_page_information",
     "click",
+    "fill",
+    "fill_field",
     "fill_form",
     "submit_form",
+    "select_option",
+    "scroll",
+    "press_key",
+    "hover",
+    "wait_for_element",
+    "wait_for_navigation",
+    "screenshot",
     "download",
     "wait",
     "verify",
@@ -188,6 +201,14 @@ ALLOWED_ACTION_TYPES: set[str] = {
     "drop_elective",
     "pay_fee",
     "submit_leave_application",
+}
+
+DESTRUCTIVE_ACTION_TYPES: set[str] = {
+    "register_elective",
+    "drop_elective",
+    "pay_fee",
+    "submit_leave_application",
+    "submit_form",
 }
 
 IRREVERSIBLE_ACTIONS: set[str] = {

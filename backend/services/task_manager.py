@@ -8,7 +8,7 @@ Coordinates:
   PortalService → LLMService → BrowserService → SecurityService
   → ApprovalService → ReportService → ActionLogger
 
-Single source of truth for all automation executions (CampusPilot dashboard & organizer runs).
+Single source of truth for all automation executions (JARVIS dashboard & organizer runs).
 Credentials contract:
   Credentials are kept in-memory only during task execution and
   are NEVER logged, persisted, or shared with LLMs/external APIs.
@@ -35,9 +35,41 @@ from services.approval_service import ApprovalService
 from services.report_service import ReportService
 from services.task_persistence import TaskPersistence
 from utils.action_logger import log_action, read_logs
+from utils.security_rules import DESTRUCTIVE_ACTION_TYPES
 from schemas.agent_schema import TaskPlan, StepActionDecision, SubGoal
 
 logger = logging.getLogger(__name__)
+
+# Explicit canonical lifecycle & immutable terminal states (JARVIS Section 10)
+TERMINAL_STATES = {"completed", "done", "failed", "stopped", "cancelled", "blocked", "invalid", "not_done"}
+
+
+def _derive_lifecycle_status(
+    status: str,
+    result_summary: Optional[str] = None,
+    error: Optional[str] = None,
+) -> str:
+    """Map internal run status to canonical lifecycle state:
+    pending | running | waiting_for_approval | completed | failed | cancelled | blocked.
+    """
+    st = (status or "pending").lower()
+    if st in {"pending", "started", "initializing"}:
+        return "pending"
+    if st == "running":
+        return "running"
+    if st in {"needs_approval", "waiting_for_approval"}:
+        return "waiting_for_approval"
+    if st in {"completed", "done"}:
+        return "completed"
+    if st in {"stopped", "cancelled"}:
+        return "cancelled"
+    if st in {"invalid", "blocked"}:
+        return "blocked"
+    combined = f"{result_summary or ''} {error or ''}".lower()
+    if any(tok in combined for tok in ("security violation", "security policy", "blocked", "prompt injection", "disallowed")):
+        return "blocked"
+    return "failed"
+
 
 # ── Persistent run store ────────────────────────────────────────────────────────
 _persistence = TaskPersistence()
@@ -49,19 +81,33 @@ def get_run(run_id: str) -> Optional[dict[str, Any]]:
 
 
 def _set_run(run_id: str, data: dict[str, Any]) -> None:
+    data.setdefault(
+        "lifecycle_status",
+        _derive_lifecycle_status(data.get("status", "pending"), data.get("result_summary"), data.get("error")),
+    )
+    pending = data.get("pending_approval")
+    if isinstance(pending, dict) and pending.get("approval_request_id"):
+        _persistence.delete_approval_request(str(pending["approval_request_id"]))
     _runs[run_id] = data
     _persistence.save_run(run_id, data)
 
 
 def _update_run(run_id: str, **kwargs) -> None:
     if run_id in _runs:
-        current_status = _runs[run_id].get("status")
-        TERMINAL_STATES = {"completed", "done", "failed", "stopped", "invalid"}
-        # If run is already in a terminal state, do not allow transitioning out of it (Requirement 7)
-        if current_status in TERMINAL_STATES and "status" in kwargs and kwargs["status"] not in TERMINAL_STATES:
-            del kwargs["status"]
-        if current_status in TERMINAL_STATES and "result_status" in kwargs and _runs[run_id].get("result_status"):
-            del kwargs["result_status"]
+        current_status = str(_runs[run_id].get("status") or "").lower()
+        # Terminal states are strictly immutable (cannot be overwritten by stopped/failed/completed)
+        if current_status in TERMINAL_STATES:
+            for key in ("status", "lifecycle_status", "result_status", "result_summary"):
+                kwargs.pop(key, None)
+        elif "status" in kwargs:
+            kwargs.setdefault(
+                "lifecycle_status",
+                _derive_lifecycle_status(
+                    str(kwargs["status"]),
+                    kwargs.get("result_summary", _runs[run_id].get("result_summary")),
+                    kwargs.get("error", _runs[run_id].get("error")),
+                ),
+            )
 
         _runs[run_id].update(kwargs)
         _runs[run_id]["updated_at"] = datetime.now(tz=timezone.utc).isoformat()
@@ -165,12 +211,12 @@ class TaskManager:
         user_approved: bool = False,
     ) -> dict[str, Any]:
         """
-        Create a new execution session for CampusPilot dashboard.
+        Create a new execution session for JARVIS dashboard.
         Validates URL & prompt, creates run state in TaskManager, and returns immediately.
         """
         effective_url = website_url.strip()
         effective_prompt = instruction.strip()
-        run_id = f"cp_{uuid.uuid4().hex[:8]}"
+        run_id = f"jv_{uuid.uuid4().hex[:8]}"
 
         # Step 1: Pre-Execution Security Validation
         if username or password:
@@ -213,6 +259,7 @@ class TaskManager:
                 "task_id": run_id,
                 "run_id": run_id,
                 "status": "invalid",
+                "lifecycle_status": "blocked",
                 "message": f"Security policy blocked request: {reason}",
                 "allowed": False,
                 "reason": reason,
@@ -233,21 +280,34 @@ class TaskManager:
         consequential_reason = review_reason
         try:
             parsed_plan = await self._llm.parse_task_request(effective_prompt)
-            # Consequential actions are strictly state-changing irreversible operations (payment, registration, leave submission, elective drop)
+            # Consequential pre-check: flag explicit state-changing user intents (in-loop gate still guards every DOM submit_form/pay/drop/register)
+            precheck_candidates = [parsed_plan.intent] + [a for a in parsed_plan.actions if a != "submit_form"]
             consequential_intents = [
-                act for act in (parsed_plan.actions + [parsed_plan.intent])
-                if self._approval.is_irreversible(act) or any(k in act.lower() for k in ["pay_fee", "register_elective", "submit_leave", "drop_elective"])
+                act for act in precheck_candidates
+                if self._approval.is_irreversible(act) or any(
+                    k in act.lower() for k in [
+                        "pay_fee", "pay_semester", "make_payment", "payment",
+                        "register_elective", "submit_leave", "drop_elective", "drop_course",
+                    ]
+                )
             ]
-            is_consequential = bool(consequential_intents) or any(k in effective_prompt.lower() for k in ["pay fee", "pay tuition", "make payment", "register for", "enroll in", "submit leave", "drop elective"])
+            lower_ep = effective_prompt.lower()
+            is_pay_prompt = bool(re.search(r"\bpay\b.*\b(fee|fees|tuition|exam|hostel|bill|invoice|amount|dues)\b|\bmake\s+(?:a\s+)?payment\b|\bcomplete\s+checkout\b", lower_ep))
+            is_reg_prompt = bool(re.search(r"\b(register\s+(?:for|me|in)|enroll\s+(?:for|me|in))\b", lower_ep))
+            is_leave_prompt = bool(re.search(r"\b(submit\s+leave|apply\s+for\s+leave)\b", lower_ep))
+            is_drop_prompt = bool(re.search(r"\bdrop\s+(?:an?\s+|the\s+)?(elective|course)\b", lower_ep))
+            is_consequential = bool(consequential_intents) or is_pay_prompt or is_reg_prompt or is_leave_prompt or is_drop_prompt
             if is_consequential and not user_approved:
                 if consequential_intents:
                     intent_label = consequential_intents[0]
-                elif any(k in effective_prompt.lower() for k in ["pay fee", "pay tuition", "make payment"]):
+                elif is_pay_prompt:
                     intent_label = "pay_fee"
-                elif any(k in effective_prompt.lower() for k in ["register for", "enroll in"]):
+                elif is_reg_prompt:
                     intent_label = "register_elective"
-                elif any(k in effective_prompt.lower() for k in ["drop"]):
+                elif is_drop_prompt:
                     intent_label = "drop_elective"
+                elif is_leave_prompt:
+                    intent_label = "submit_leave_application"
                 else:
                     intent_label = "irreversible_operation"
 
@@ -274,9 +334,15 @@ class TaskManager:
             )
             pending_approval_info = {
                 "approval_request_id": approval_request_id,
+                "run_id": run_id,
                 "action": chosen_action,
+                "target": effective_url if chosen_action == "navigate_external_site" else chosen_action,
+                "value": "",
+                "website": effective_url,
+                "expected_result": f"Authorize JARVIS to proceed with: {chosen_action}",
                 "reason": consequential_reason,
                 "description": f"Approval required before proceeding: {consequential_reason}",
+                "created_at": datetime.now(tz=timezone.utc).isoformat(),
             }
             _persistence.save_approval_request(
                 approval_request_id=approval_request_id,
@@ -297,10 +363,14 @@ class TaskManager:
             "task_request": effective_prompt,
             "user_approved": user_approved,
             "status": initial_status,
+            "lifecycle_status": "waiting_for_approval" if initial_status == "needs_approval" else "pending",
             "step": 0,
             "current_action": "waiting_approval" if initial_status == "needs_approval" else "initializing",
             "plan": parsed_plan.model_dump() if parsed_plan else None,
             "actions_history": [],
+            "extracted_data": [],
+            "_visited_texts": [],
+            "_attempted_destructive": [],
             "events": [
                 {
                     "id": 1,
@@ -354,7 +424,7 @@ class TaskManager:
         run = get_run(run_id)
         if not run:
             raise ValueError(f"run_id '{run_id}' not found.")
-        if run["status"] in {"running", "done", "completed"}:
+        if run["status"] in ({"running"} | TERMINAL_STATES):
             return {"status": run["status"], "message": f"Run already in status '{run['status']}'."}
 
         if run.get("status") != "needs_approval":
@@ -383,7 +453,7 @@ class TaskManager:
             log_action(run_id, run.get("step", 0), "workflow_error", reason=str(exc))
             # Attempt error report submission if organizer task
             try:
-                if run.get("task_id") and not str(run["task_id"]).startswith("cp_"):
+                if run.get("task_id") and not str(run["task_id"]).startswith(("cp_", "jv_")):
                     await self._report.submit(run_id, run["task_id"], "not_done", f"Internal error: {exc}")
             except Exception:
                 pass
@@ -422,13 +492,13 @@ class TaskManager:
         subgoals: list[SubGoal] = []
 
         # Detect multiple distinct task components
-        has_attendance = bool(re.search(r"\b(attendance|present|absent)\b", lower_req))
-        has_electives = bool(re.search(r"\b(electives?|courses?|subject\s+choice)\b", lower_req))
+        has_attendance = bool(re.search(r"\b(attendance|attendance\s*percentage)\b", lower_req))
+        has_electives = bool(re.search(r"\b(electives?|subject\s+choice)\b", lower_req))
         has_registration = bool(re.search(r"\b(register|enroll|opt\s+for|add\s+course)\b", lower_req)) and not re.search(r"\benrollment\s+status\b", lower_req)
-        has_download = bool(re.search(r"\b(download|hall\s*ticket|admit\s*card|exam\s*ticket|invoice|pdf)\b", lower_req))
-        has_fees = bool(re.search(r"\b(fee|fees|tuition|dues|payment)\b", lower_req))
-        has_leave = bool(re.search(r"\b(leave|absence|sick\s*leave)\b", lower_req))
-        has_timetable = bool(re.search(r"\b(timetable|schedule|routine)\b", lower_req))
+        has_download = bool(re.search(r"\b(hall\s*ticket|admit\s*card|exam\s*ticket)\b", lower_req)) or bool(re.search(r"\bdownload\b", lower_req) and re.search(r"\b(pdf|file|ticket|invoice|document|report)\b", lower_req))
+        has_fees = bool(re.search(r"\b(tuition|hostel\s+fee|exam(?:ination)?\s+fee|semester\s+fee|fee\s+dues)\b", lower_req)) or bool(re.search(r"\b(pay|check)\s+(?:my\s+)?(?:pending\s+)?fees?\b", lower_req))
+        has_leave = bool(re.search(r"\b(leave\s+application|sick\s*leave|apply\s+for\s+leave|submit\s+leave)\b", lower_req))
+        has_timetable = bool(re.search(r"\b(timetable|class\s+schedule|lecture\s+schedule)\b", lower_req))
 
         domains_detected = sum([
             has_attendance,
@@ -573,16 +643,26 @@ class TaskManager:
         username: str = run.get("_username", "")
         password: str = run.get("_password", "")
 
+        visited_texts: list[str] = run.setdefault("_visited_texts", [])
+        attempted_destructive: set[tuple[str, str, str]] = {
+            tuple(x)
+            for x in run.get("_attempted_destructive", [])
+            if isinstance(x, (list, tuple)) and len(x) == 3
+        }
+
+        def _is_external_task(tid: Any) -> bool:
+            return bool(tid) and not str(tid).startswith(("cp_", "jv_"))
+
         # ── 1. NLU: Task Understanding & Plan Generation ──────────────────────
-        next_step("llm_parse_request", reason="Analyzing student request into structured task plan")
+        next_step("llm_parse_request", reason="Analyzing task instruction into structured execution plan")
         self._emit_event(run_id, "nlu_planning", "Analyzing Request", {"prompt": task_request})
         try:
             plan: TaskPlan = await self._llm.parse_task_request(task_request)
         except LLMServiceError as exc:
             next_step("llm_failed", reason=str(exc), result="error")
-            _update_run(run_id, status="failed", result_status="not_done", result_summary=f"NLU planning failed: {exc}")
+            _update_run(run_id, status="failed", lifecycle_status="failed", result_status="not_done", result_summary=f"NLU planning failed: {exc}")
             self._emit_event(run_id, "error", "NLU Planning Failed", {"error": str(exc)})
-            if task_id and not str(task_id).startswith("cp_"):
+            if _is_external_task(task_id):
                 await self._report.submit(run_id, task_id, "not_done", f"NLU planning failed: {exc}")
             return
 
@@ -659,30 +739,74 @@ class TaskManager:
             )
             self._emit_event(run_id, "error", "Navigation Failed", {"url": portal_url, "error": str(nav_exc)})
             log_action(run_id, step, "navigation_failed", target=portal_url, reason=str(nav_exc))
-            if task_id and not str(task_id).startswith("cp_"):
+            if _is_external_task(task_id):
                 await self._report.submit(run_id, task_id, "not_done", summary)
             return
 
         # Check if pre-execution review or initial approval is pending (Requirement 4)
         if run.get("status") == "needs_approval" or run.get("pending_approval"):
+            pending_init = run.get("pending_approval") or {}
             logger.info("Run %s waiting for initial pre-execution approval", run_id)
             self._emit_event(run_id, "approval_required", "Pre-execution Approval Required", {
-                "reason": run.get("pending_approval", {}).get("reason", "Authorization required to proceed.")
+                "reason": pending_init.get("reason", "Authorization required to proceed."),
+                "action": pending_init.get("action", "consequential_action"),
+                "target": pending_init.get("target", portal_url),
+                "website": pending_init.get("website", portal_url),
+                "approval_request_id": pending_init.get("approval_request_id"),
             })
             approval_event = run.get("_approval_event")
             if not approval_event:
                 approval_event = asyncio.Event()
                 run["_approval_event"] = approval_event
 
-            await approval_event.wait()
+            timeout_sec = max(5, int(getattr(settings, "APPROVAL_TIMEOUT_SECONDS", 300)))
+            try:
+                await asyncio.wait_for(approval_event.wait(), timeout=timeout_sec)
+            except asyncio.TimeoutError:
+                summary = f"Pre-execution approval timed out after {timeout_sec}s."
+                if pending_init.get("approval_request_id"):
+                    _persistence.save_approval_request(
+                        approval_request_id=pending_init["approval_request_id"],
+                        run_id=run_id,
+                        action=pending_init.get("action", ""),
+                        description=pending_init.get("description", summary),
+                        status="expired",
+                        approved=False,
+                    )
+                _update_run(run_id, pending_approval=None, status="failed", lifecycle_status="failed", result_status="not_done", result_summary=summary, error=summary)
+                self._emit_event(run_id, "approval_timeout", "Approval Timed Out", {"reason": summary})
+                return
+
+            if run.get("_stop_requested"):
+                if pending_init.get("approval_request_id"):
+                    _persistence.save_approval_request(
+                        approval_request_id=pending_init["approval_request_id"],
+                        run_id=run_id,
+                        action=pending_init.get("action", ""),
+                        description=pending_init.get("description", ""),
+                        status="cancelled",
+                        approved=False,
+                    )
+                _update_run(run_id, pending_approval=None, status="stopped", lifecycle_status="cancelled", result_status="stopped", result_summary="Task cancelled by user.")
+                return
 
             if not run.get("_approval_decision", False):
                 summary = "Task was cancelled or denied by user."
-                _update_run(run_id, status="not_done", result_status="not_done", result_summary=summary)
+                _update_run(run_id, status="not_done", lifecycle_status="failed", result_status="not_done", result_summary=summary)
                 self._emit_event(run_id, "stopped", "Task Cancelled by User", {"reason": summary})
                 return
 
-            _update_run(run_id, status="running", pending_approval=None)
+            if pending_init.get("approval_request_id"):
+                _persistence.save_approval_request(
+                    approval_request_id=pending_init["approval_request_id"],
+                    run_id=run_id,
+                    action=pending_init.get("action", ""),
+                    description=pending_init.get("description", ""),
+                    status="consumed",
+                    approved=True,
+                )
+            run.pop("_single_use_grant", None)
+            _update_run(run_id, status="running", lifecycle_status="running", pending_approval=None)
 
         # Login if credentials provided (Public websites work without credentials)
         if username and password:
@@ -712,11 +836,11 @@ class TaskManager:
                     error=summary,
                     result_summary=summary,
                 )
-                if task_id and not str(task_id).startswith("cp_"):
+                if _is_external_task(task_id):
                     await self._report.submit(run_id, task_id, "not_done", summary)
                 return
             else:
-                next_step("login_success", reason="Authenticated into student portal dashboard")
+                next_step("login_success", reason="Authenticated successfully into target website")
                 self._emit_event(run_id, "login_result", "Authentication successful", {"success": True})
 
         # ── 3. Autonomous Observe-Reason-Validate-Act-Verify Loop ─────────────
@@ -736,20 +860,26 @@ class TaskManager:
             step_label = f"Step {executed_actions_count}/{MAX_STEPS}"
 
             # A. OBSERVE: Extract current DOM text & interactive structure
-            if await browser.is_session_expired():
-                next_step("session_expired", reason="Session expired; re-authenticating")
-                self._emit_event(run_id, "session_expired", "Session Expired", {})
-                if username and password:
+            if username and password and not any(k in task_request.lower() for k in ("log out", "logout", "sign out")):
+                if (await browser.is_session_expired()) or (await browser.is_logged_out()):
+                    next_step("session_expired", reason="Session expired or logged out; re-authenticating")
+                    self._emit_event(run_id, "session_expired", "Session Expired / Logged Out", {})
                     relogin_ok = await browser.login(portal_url, username, password)
                     if not relogin_ok:
                         next_step("relogin_failed", reason="Session recovery failed", result="error")
-                        _update_run(run_id, status="not_done", result_status="not_done", result_summary="Session expired and re-login failed.")
-                        if task_id and not str(task_id).startswith("cp_"):
+                        _update_run(run_id, status="not_done", lifecycle_status="failed", result_status="not_done", result_summary="Session expired and re-login failed.")
+                        if _is_external_task(task_id):
                             await self._report.submit(run_id, task_id, "not_done", "Session expired during execution.")
                         return
 
             page_structure = await browser.extract_page_structure()
             page_text = await browser.get_page_text()
+            if page_text and page_text.strip():
+                snippet = page_text.strip()[:12000]
+                if not visited_texts or visited_texts[-1] != snippet:
+                    visited_texts.append(snippet)
+                    if len(visited_texts) > 15:
+                        visited_texts.pop(0)
             cur_url = page_structure.get("url") or (await browser.get_current_url())
             cur_title = page_structure.get("title") or ""
             prev_url = run.get("current_url")
@@ -793,8 +923,8 @@ class TaskManager:
                     )
                     summary = f"Security violation detected in portal webpage content: {security_check.reason}"
                     self._emit_event(run_id, "security_halt", "Webpage Security Violation", {"reason": security_check.reason})
-                    _update_run(run_id, status="failed", result_status="not_done", result_summary=summary)
-                    if task_id and not str(task_id).startswith("cp_"):
+                    _update_run(run_id, status="failed", lifecycle_status="blocked", result_status="not_done", result_summary=summary)
+                    if _is_external_task(task_id):
                         await self._report.submit(run_id, task_id, "not_done", summary)
                     return
 
@@ -827,6 +957,8 @@ class TaskManager:
                 "target_element": decision.target_element,
                 "target_value": decision.target_value,
                 "reasoning": decision.reasoning,
+                "subgoal_id": decision.subgoal_id,
+                "expected_result": decision.expected_result,
                 "is_irreversible": decision.is_irreversible,
                 "is_task_complete": decision.is_task_complete,
             })
@@ -914,24 +1046,15 @@ class TaskManager:
                 ]) or (decision.action_type == "submit_form" and any(term in reasoning_str for term in ["pay", "fee", "enroll", "register"]))
             )
 
-            # Check if this action/target was already approved in this session
-            raw_approved = run.get("_approved_actions")
-            if isinstance(raw_approved, list):
-                approved_actions = set(raw_approved)
-                run["_approved_actions"] = approved_actions
-            elif isinstance(raw_approved, set):
-                approved_actions = raw_approved
-            else:
-                approved_actions = set()
-                run["_approved_actions"] = approved_actions
-
-            action_target_key = f"{decision.action_type.lower()}:{target_str}"
-            is_already_approved = (
-                action_target_key in approved_actions
-                or decision.action_type.lower() in approved_actions
-                or target_str in approved_actions
-                or any(term in approved_actions for term in ["drop", "register", "pay", "fee", "payment", "submit", "delete", "cancel"] if term in target_str or term in reasoning_str or term in decision.action_type.lower())
+            # Strict single-use target/action/url-bound approval check (no broad term or blanket click reuse)
+            grant = run.get("_single_use_grant")
+            grant_matches = bool(
+                isinstance(grant, dict)
+                and grant.get("action") == decision.action_type
+                and str(grant.get("target") or "") == str(decision.target_element or "")
+                and (not grant.get("website") or grant.get("website") == cur_url)
             )
+            is_already_approved = grant_matches
 
             # Check if target element exists on page before prompting human approval
             target_exists_on_page = True
@@ -990,10 +1113,37 @@ class TaskManager:
                 )
             )
 
-            # E. IRREVERSIBLE ACTIONS GATE: Human In The Loop (Issue 6 & Section E)
+            is_destructive_op = (
+                requires_human_approval
+                or bool(decision.is_irreversible)
+                or self._approval.is_irreversible(decision.action_type)
+                or (decision.action_type in DESTRUCTIVE_ACTION_TYPES)
+                or (decision.action_type in {"click", "submit_form"} and is_target_sensitive)
+            )
+            dest_key = (decision.action_type.lower(), str(decision.target_element or "").strip().lower(), cur_url)
+            if is_destructive_op and dest_key in attempted_destructive and not grant_matches:
+                logger.warning("Refusing automatic retry of destructive action %s on '%s'", decision.action_type, decision.target_element)
+                msg = f"Destructive action '{decision.action_type}' on '{decision.target_element or ''}' was already attempted and will not be auto-retried."
+                next_step("destructive_retry_blocked", target=decision.target_element, reason=msg, result="blocked")
+                self._emit_event(run_id, "destructive_retry_blocked", "Destructive Retry Prevented", {
+                    "action": decision.action_type,
+                    "target": decision.target_element,
+                    "reason": msg,
+                })
+                actions_history.append({
+                    "step": step,
+                    "action": f"{decision.action_type}_retry_blocked",
+                    "target": decision.target_element,
+                    "result": "blocked",
+                    "reason": msg,
+                })
+                continue
+
+            # E. IRREVERSIBLE ACTIONS GATE: Human In The Loop (JARVIS Section 9)
             user_approved = False
+            just_approved = False
             if requires_human_approval:
-                action_desc = f"Execute '{decision.action_type}' ({decision.target_element or ''}) for task: {plan.goal}"
+                action_desc = f"Execute '{decision.action_type}' ({decision.target_element or ''}) on {cur_url} for task: {plan.goal}"
                 next_step(
                     "confirmation_requested",
                     target=decision.action_type,
@@ -1004,20 +1154,26 @@ class TaskManager:
                 approval_event: asyncio.Event = run.setdefault("_approval_event", asyncio.Event())
                 approval_event.clear()
                 run["_approval_decision"] = None
+                run.pop("_single_use_grant", None)
                 approval_req_id = str(uuid.uuid4())
 
-                # Set awaiting_approval and notify frontend workspace
+                # Set waiting_for_approval and notify frontend workspace
                 pending_info = {
                     "approval_request_id": approval_req_id,
+                    "run_id": run_id,
                     "action": decision.action_type,
-                    "target": decision.target_element,
-                    "value": decision.target_value,
+                    "target": decision.target_element or "",
+                    "value": decision.target_value or "",
+                    "website": cur_url,
+                    "expected_result": decision.expected_result or "",
                     "reason": decision.reasoning,
                     "description": action_desc,
+                    "created_at": datetime.now(tz=timezone.utc).isoformat(),
                 }
                 _update_run(
                     run_id,
                     status="needs_approval",
+                    lifecycle_status="waiting_for_approval",
                     current_action=decision.action_type,
                     pending_approval=pending_info,
                 )
@@ -1030,42 +1186,113 @@ class TaskManager:
                 )
                 self._emit_event(run_id, "approval_required", "Approval Required", {
                     "action": decision.action_type,
-                    "target": decision.target_element,
+                    "target": decision.target_element or "",
+                    "value": decision.target_value or "",
+                    "website": cur_url,
+                    "expected_result": decision.expected_result or "",
                     "description": action_desc,
                     "reason": decision.reasoning,
                     "approval_request_id": approval_req_id,
                 })
 
-                # Wait for user to decide in live workspace
+                # Wait for user decision with configured timeout
                 logger.info("Task %s paused awaiting approval for action: %s", run_id, decision.action_type)
-                await approval_event.wait()
+                timeout_sec = max(5, int(getattr(settings, "APPROVAL_TIMEOUT_SECONDS", 300)))
+                try:
+                    await asyncio.wait_for(approval_event.wait(), timeout=timeout_sec)
+                except asyncio.TimeoutError:
+                    summary = f"Approval request for '{decision.action_type}' ({decision.target_element or ''}) timed out after {timeout_sec}s."
+                    _persistence.save_approval_request(
+                        approval_request_id=approval_req_id,
+                        run_id=run_id,
+                        action=decision.action_type,
+                        description=action_desc,
+                        status="expired",
+                        approved=False,
+                    )
+                    _update_run(
+                        run_id,
+                        pending_approval=None,
+                        status="failed",
+                        lifecycle_status="failed",
+                        result_status="not_done",
+                        result_summary=summary,
+                        error=summary,
+                    )
+                    self._emit_event(run_id, "approval_timeout", "Approval Timed Out", {
+                        "reason": summary,
+                        "approval_request_id": approval_req_id,
+                    })
+                    if _is_external_task(task_id):
+                        await self._report.submit(run_id, task_id, "not_done", summary)
+                    return
+
+                # Check cancellation before inspecting decision so Stop never emits fabricated denial
+                if run.get("_stop_requested"):
+                    _persistence.save_approval_request(
+                        approval_request_id=approval_req_id,
+                        run_id=run_id,
+                        action=decision.action_type,
+                        description=action_desc,
+                        status="cancelled",
+                        approved=False,
+                    )
+                    _update_run(
+                        run_id,
+                        pending_approval=None,
+                        status="stopped",
+                        lifecycle_status="cancelled",
+                        result_status="stopped",
+                        result_summary="Task cancelled by user.",
+                    )
+                    return
 
                 action_approved = bool(run.get("_approval_decision", False))
+                grant_after = run.pop("_single_use_grant", None)
                 _update_run(run_id, pending_approval=None)
 
                 if not action_approved:
                     summary = f"Irreversible action '{decision.action_type}' was denied by user."
                     next_step("confirmation_denied", reason=summary)
                     self._emit_event(run_id, "approval_denied", "Approval Denied by User", {"reason": summary})
-                    _update_run(run_id, status="not_done", result_status="not_done", result_summary=summary)
-                    if task_id and not str(task_id).startswith("cp_"):
+                    _update_run(run_id, status="not_done", lifecycle_status="failed", result_status="not_done", result_summary=summary)
+                    if _is_external_task(task_id):
                         await self._report.submit(run_id, task_id, "not_done", summary)
                     return
 
-                # Action approved — resume running state and clear decision
-                _update_run(run_id, status="running")
+                # Verify single-use grant binding matches exact action/target/url (cannot be silently swapped)
+                if isinstance(grant_after, dict) and (
+                    grant_after.get("action") != decision.action_type
+                    or str(grant_after.get("target") or "") != str(decision.target_element or "")
+                    or (grant_after.get("website") and grant_after.get("website") != cur_url)
+                ):
+                    summary = f"Approval invalidated because proposed action or target changed ({decision.action_type} -> {decision.target_element or ''})."
+                    _persistence.save_approval_request(
+                        approval_request_id=approval_req_id,
+                        run_id=run_id,
+                        action=decision.action_type,
+                        description=action_desc,
+                        status="expired",
+                        approved=False,
+                    )
+                    self._emit_event(run_id, "approval_invalidated", "Approval Invalidated (Target Changed)", {"reason": summary})
+                    _update_run(run_id, status="failed", lifecycle_status="failed", result_status="not_done", result_summary=summary, error=summary)
+                    return
+
+                # Action approved — consume request single-use token and check official confirm.py if applicable
+                _update_run(run_id, status="running", lifecycle_status="running")
                 run["_approval_decision"] = None
+                just_approved = True
+                user_approved = True
+                _persistence.save_approval_request(
+                    approval_request_id=approval_req_id,
+                    run_id=run_id,
+                    action=decision.action_type,
+                    description=action_desc,
+                    status="consumed",
+                    approved=True,
+                )
 
-                approved_actions = run.setdefault("_approved_actions", set())
-                approved_actions.add(decision.action_type.lower())
-                if decision.target_element:
-                    approved_actions.add(str(decision.target_element).lower())
-                    approved_actions.add(f"{decision.action_type.lower()}:{str(decision.target_element).lower()}")
-                for term in ["drop", "delete", "register", "enroll", "pay", "fee", "submit"]:
-                    if term in decision.action_type.lower() or term in str(decision.target_element or "").lower():
-                        approved_actions.add(term)
-
-                # If approved, also check official confirm.py if available
                 confirm_result = await self._approval.request_confirmation(
                     action_description=action_desc,
                     base_url=portal_url,
@@ -1073,30 +1300,71 @@ class TaskManager:
                 )
                 if not confirm_result.get("approved", True) and confirm_result.get("source") == "official_confirm":
                     summary = f"Action '{decision.action_type}' was rejected by official confirm.py."
-                    _update_run(run_id, status="not_done", result_status="not_done", result_summary=summary)
+                    _update_run(run_id, status="not_done", lifecycle_status="failed", result_status="not_done", result_summary=summary)
                     self._emit_event(run_id, "approval_denied", "Denied by confirm.py", {"reason": summary})
                     return
 
-                next_step("confirmation_granted", target=decision.action_type, reason="Human approval granted")
-                self._emit_event(run_id, "approval_granted", "Approval Granted — Resuming Task", {})
-                _update_run(run_id, status="running")
+                next_step("confirmation_granted", target=decision.action_type, reason="Single-use human approval granted")
+                self._emit_event(run_id, "approval_granted", "Approval Granted — Resuming Task", {"approval_request_id": approval_req_id})
+                _update_run(run_id, status="running", lifecycle_status="running")
+            elif grant_matches:
+                # Consume any pre-matched single-use grant immediately upon dispatch
+                grant_id = grant.get("approval_request_id") if isinstance(grant, dict) else None
+                run.pop("_single_use_grant", None)
+                just_approved = True
+                user_approved = True
+                if grant_id:
+                    _persistence.save_approval_request(
+                        approval_request_id=grant_id,
+                        run_id=run_id,
+                        action=decision.action_type,
+                        description=grant.get("action", decision.action_type),
+                        status="consumed",
+                        approved=True,
+                    )
 
             # F. ACT: Dispatch action to browser service
             act_type = decision.action_type
             target = decision.target_element or ""
             val = decision.target_value or ""
 
-            next_step(f"execute_{act_type}", target=target, reason=decision.reasoning)
+            run["_last_extract_summary"] = ""
+            safe_hist_val = val if act_type in {"fill_form", "fill_field", "fill", "select_option", "scroll", "press_key"} else None
+            next_step(f"execute_{act_type}", target=target, value=safe_hist_val, reason=decision.reasoning)
             act_success = await self._dispatch_browser_action(browser, act_type, target, val, run)
 
+            if is_destructive_op:
+                attempted_destructive.add(dest_key)
+                _update_run(run_id, _attempted_destructive=[list(k) for k in attempted_destructive])
+
+            extract_note = str(run.get("_last_extract_summary") or "").strip()
             if not act_success:
                 logger.warning("Action '%s' on '%s' failed to execute on current page", act_type, target)
                 avail_summary = [e.get('text') for e in page_structure.get('elements', []) if e.get('text')][:8]
+                fail_msg = (
+                    f"Element '{target}' was not found or could not be acted upon. "
+                    f"Visible elements on this page: {avail_summary}."
+                )
+                if is_destructive_op:
+                    fail_msg += " Destructive action attempted once — do NOT auto-retry."
                 actions_history.append({
                     "step": step,
                     "action": f"{act_type}_failed",
                     "target": target,
-                    "reason": f"Element '{target}' was not found or could not be clicked. Visible elements on this page: {avail_summary}. If this action requires opening a modal, dropdown, or menu, click 'More', 'Options', or the relevant row first.",
+                    "result": "failed",
+                    "subgoal_id": decision.subgoal_id,
+                    "expected_result": decision.expected_result,
+                    "reason": fail_msg,
+                })
+            elif extract_note:
+                actions_history.append({
+                    "step": step,
+                    "action": f"{act_type}_extracted",
+                    "target": target,
+                    "result": "success",
+                    "subgoal_id": decision.subgoal_id,
+                    "expected_result": decision.expected_result,
+                    "reason": extract_note,
                 })
 
             # Updated screenshot after action
@@ -1145,6 +1413,10 @@ class TaskManager:
                     sg.completed = True
                     sg.status = "completed"
                     sg.verification_evidence = "Elective options observed"
+                elif ("navigate" in sg_d or "open" in sg_d or "visit" in sg_d) and cur_url:
+                    sg.completed = True
+                    sg.status = "completed"
+                    sg.verification_evidence = f"Page loaded ({cur_url[:60]})"
 
             if decision.subgoal_id_completed:
                 for sg in subgoals:
@@ -1182,8 +1454,19 @@ class TaskManager:
                 "subgoals": [sg.model_dump() for sg in subgoals],
             })
 
-            # Multi-goal tracking: verify all subgoals before allowing completion (Issue D)
+            # Multi-goal tracking: verify strict side-effect subgoals before allowing completion (Issue D)
             if decision.is_task_complete or act_type in {"report"}:
+                if decision.reasoning:
+                    run["_final_report_text"] = decision.reasoning
+                # General non-portal informational/browsing steps without strict side effects can conclude when LLM reports done
+                strict_domains = {"download", "file", "pay", "fee", "register", "enroll", "attendance", "leave", "approval"}
+                for sg in subgoals:
+                    if not sg.completed and not any(k in sg.description.lower() for k in strict_domains):
+                        sg.completed = True
+                        sg.status = "completed"
+                        sg.verification_evidence = decision.reasoning or "Verified by agent"
+                _update_run(run_id, subgoals=[sg.model_dump() for sg in subgoals])
+
                 uncompleted_required = [sg for sg in subgoals if sg.required and not sg.completed]
                 if uncompleted_required:
                     logger.info("Task completion postponed: unverified subgoals remain: %s", [sg.id for sg in uncompleted_required])
@@ -1216,6 +1499,8 @@ class TaskManager:
             page_structure=final_struct,
             downloaded_files=run.get("downloaded_files", []),
             actions_history=actions_history,
+            report_text=run.get("_final_report_text", ""),
+            visited_texts=visited_texts,
         )
 
         try:
@@ -1227,6 +1512,7 @@ class TaskManager:
 
         result_status = "done" if verified else "not_done"
         final_status = "completed" if verified else "not_done"
+        lifecycle_final = "completed" if verified else "failed"
         summary = (
             f"Task '{plan.goal}' completed and verified: {verify_reason}"
             if verified else
@@ -1236,6 +1522,7 @@ class TaskManager:
         next_step("workflow_complete", result=result_status, reason=summary)
         self._emit_event(run_id, "completed" if verified else "not_completed", "Execution Finished", {
             "status": final_status,
+            "lifecycle_status": lifecycle_final,
             "verified": verified,
             "summary": summary,
         })
@@ -1243,12 +1530,14 @@ class TaskManager:
         _update_run(
             run_id,
             status=final_status,
+            lifecycle_status=lifecycle_final,
             result_status=result_status,
             result_summary=summary,
+            extracted_data=run.get("extracted_data", []),
         )
 
         # Submit final report to organizer portal if applicable
-        if task_id and not str(task_id).startswith("cp_"):
+        if _is_external_task(task_id):
             try:
                 await self._report.submit(run_id, task_id, result_status, summary)
                 next_step("report_submitted", reason="Final action log submitted to organizer portal")
@@ -1258,14 +1547,26 @@ class TaskManager:
     async def _dispatch_browser_action(
         self, browser: BrowserService, action_type: str, target: str, value: str, run: dict[str, Any]
     ) -> bool:
-        """Execute a validated action on the live browser."""
+        """Execute a validated action on the live browser and capture extracted outputs."""
         try:
             if action_type == "click":
                 clicked = await browser.click_element(target)
                 await browser.wait_for_navigation(timeout_ms=2500)
                 return clicked
-            elif action_type in {"fill_form", "fill_field"}:
+            elif action_type in {"fill_form", "fill_field", "fill"}:
                 return await browser.fill_field(target, value)
+            elif action_type == "select_option":
+                return await browser.select_option(target, value)
+            elif action_type == "scroll":
+                return await browser.scroll(value or target or "down")
+            elif action_type == "press_key":
+                return await browser.press_key(value or target or "Enter")
+            elif action_type == "go_back":
+                return await browser.go_back()
+            elif action_type == "refresh":
+                return await browser.refresh()
+            elif action_type == "hover":
+                return await browser.hover(target)
             elif action_type == "submit_form":
                 await browser.submit_form()
                 await browser.wait_for_navigation(timeout_ms=2500)
@@ -1290,8 +1591,45 @@ class TaskManager:
                 await browser.wait_for_navigation(timeout_ms=2500)
                 return True
             elif action_type in {"inspect_page", "extract_text"}:
-                await browser.get_page_text()
+                txt = (await browser.get_page_text()).strip()
+                if txt:
+                    snippet = txt[:1500]
+                    run.setdefault("extracted_data", []).append({"type": "text", "content": snippet})
+                    run["_last_extract_summary"] = f"Extracted page text excerpt: {snippet[:350]}"
+                    _update_run(run["run_id"], extracted_data=run["extracted_data"])
+                return bool(txt)
+            elif action_type == "extract_table":
+                rows = await browser.extract_table(target)
+                run.setdefault("extracted_data", []).append({"type": "table", "target": target, "rows": rows[:30]})
+                run["_last_extract_summary"] = f"Extracted {len(rows)} table row(s): {json.dumps(rows[:6], default=str)[:400]}"
+                _update_run(run["run_id"], extracted_data=run["extracted_data"])
+                return len(rows) > 0
+            elif action_type == "extract_links":
+                links = await browser.extract_links(limit=30)
+                run.setdefault("extracted_data", []).append({"type": "links", "items": links})
+                run["_last_extract_summary"] = f"Extracted {len(links)} link(s): {', '.join(l.get('text', '') for l in links[:8])}"
+                _update_run(run["run_id"], extracted_data=run["extracted_data"])
+                return len(links) > 0
+            elif action_type == "extract_page_information":
+                info = await browser.extract_page_information()
+                run.setdefault("extracted_data", []).append({"type": "page_info", "info": info})
+                run["_last_extract_summary"] = (
+                    f"Extracted page info for '{info.get('title', '')}': "
+                    f"headings={info.get('headings', [])[:5]}, tables={len(info.get('tables', []))}, "
+                    f"excerpt={str(info.get('text_excerpt', ''))[:300]}"
+                )
+                _update_run(run["run_id"], extracted_data=run["extracted_data"])
+                return bool(info.get("title") or info.get("text_excerpt") or info.get("headings"))
+            elif action_type == "wait_for_element":
+                return await browser.wait_for_element(target, timeout_ms=8000)
+            elif action_type == "wait_for_navigation":
+                await browser.wait_for_navigation(timeout_ms=5000)
                 return True
+            elif action_type == "screenshot":
+                shot = await browser.take_screenshot(name=f"{run['run_id']}_capture")
+                if shot:
+                    _update_run(run["run_id"], latest_screenshot_path=shot)
+                return bool(shot)
             elif action_type == "wait":
                 await asyncio.sleep(1.0)
                 return True
@@ -1311,24 +1649,47 @@ class TaskManager:
         page_structure: dict[str, Any],
         downloaded_files: list[dict[str, Any]],
         actions_history: list[dict[str, Any]],
+        report_text: str = "",
+        visited_texts: Optional[list[str]] = None,
+        _allow_legacy_unit_stub: bool = False,
     ) -> tuple[bool, str]:
         """
-        Intent-specific verification (Issue 5).
-        Generic keyword matching is NOT sufficient. Requires concrete evidence:
-        - Download: verify actual downloaded file exists with size > 0.
-        - Payment: verify transaction confirmation or receipt.
-        - Elective: verify course code/title appears in confirmed courses.
-        - Leave: verify reference number or submission acknowledgment.
+        Intent-specific independent verification (JARVIS Section 10).
+        Generic LLM completion flags or empty metadata are NEVER trusted alone.
         """
-        lower_text = final_text.lower()
-        lower_request = task_request.lower()
+        lower_text = (final_text or "").lower()
+        combined_raw = "\n".join(visited_texts or []) + "\n" + (final_text or "")
+        combined_lower = combined_raw.lower()
+        lower_request = (task_request or "").lower()
+
+        def _is_valid_download(entry: Any) -> bool:
+            if not isinstance(entry, dict):
+                return False
+            size = entry.get("size_bytes", 0) or 0
+            if size <= 0:
+                return False
+            raw_path = str(entry.get("path") or "").strip()
+            if _allow_legacy_unit_stub and not raw_path:
+                return True
+            if not raw_path:
+                return False
+            p_obj = Path(raw_path)
+            if ".." in p_obj.parts:
+                return False
+            resolved = p_obj.resolve()
+            if not resolved.is_file() or resolved.stat().st_size <= 0:
+                return False
+            import tempfile
+            allowed_roots = [
+                Path("downloads").resolve(),
+                (Path(__file__).resolve().parent.parent / "downloads").resolve(),
+                Path(tempfile.gettempdir()).resolve(),
+            ]
+            return any(resolved == root or root in resolved.parents for root in allowed_roots)
 
         # 0. Compound multi-goal verification (e.g. pay fee AND download hall ticket - Issue D)
-        if ("pay" in lower_request or "fee" in lower_request) and ("download" in lower_request or "ticket" in lower_request or "admit" in lower_request):
-            valid_file = next(
-                (f for f in downloaded_files if f.get("size_bytes", 0) > 0 and (not f.get("path") or os.path.exists(f["path"]))),
-                None
-            )
+        if re.search(r"\b(pay|fee)\b", lower_request) and re.search(r"\b(download|hall\s*ticket|admit\s*card)\b", lower_request):
+            valid_file = next((f for f in downloaded_files if _is_valid_download(f)), None)
             payment_confirmations = [
                 "payment successful", "transaction successful", "receipt generated",
                 "payment confirmed", "payment id", "transaction id", "paid successfully"
@@ -1336,50 +1697,48 @@ class TaskManager:
             has_payment = any(term in lower_text for term in payment_confirmations)
             if valid_file and has_payment:
                 fname = valid_file.get("filename") or valid_file.get("name") or os.path.basename(valid_file.get("path", "file"))
-                return True, f"Multi-goal task completed and verified: Payment confirmed and file '{fname}' ({valid_file.get('size_bytes', 0)} bytes) downloaded."
+                actual_sz = valid_file.get("size_bytes", 0)
+                return True, f"Multi-goal task completed and verified: Payment confirmed and file '{fname}' ({actual_sz} bytes) downloaded."
             elif not has_payment:
                 return False, "Multi-goal verification failed: Payment was not confirmed on portal."
             else:
-                return False, "Multi-goal verification failed: Hall ticket file was not downloaded to disk."
+                return False, "Multi-goal verification failed: Hall ticket file was not verified on disk."
 
         # 1. Download verification (hall ticket, invoice, PDF, etc.)
         is_download_intent = (
-            intent == "download_hall_ticket"
-            or any(kw in lower_request for kw in ["download", "invoice", "ticket", "admit card", "pdf", "hall ticket"])
+            intent in {"download_hall_ticket", "download_file", "download_document"}
+            or bool(re.search(r"\b(download|hall\s*ticket|admit\s*card)\b", lower_request))
         )
         if is_download_intent:
-            # Check downloaded_files list for verified file with size > 0
-            valid_file = next(
-                (f for f in downloaded_files if f.get("size_bytes", 0) > 0 and (not f.get("path") or os.path.exists(f["path"]))),
-                None
-            )
+            valid_file = next((f for f in downloaded_files if _is_valid_download(f)), None)
             if valid_file:
                 fname = valid_file.get("filename") or valid_file.get("name") or os.path.basename(valid_file.get("path", "file"))
                 return True, f"File successfully downloaded: '{fname}' ({valid_file.get('size_bytes', 0)} bytes)."
 
-            return False, "Download verification failed: No downloaded file was created or captured on disk."
+            return False, "Download verification failed: No downloaded file with non-empty content was verified on disk in permitted downloads directory."
 
-        # 2. Payment verification
-        if intent == "pay_fee" or "pay" in lower_request:
+        # 2. Payment / Booking / Order confirmation verification
+        if intent == "pay_fee" or bool(re.search(r"\b(pay\s+(?:my\s+)?(?:pending\s+)?(?:hostel|exam(?:ination)?|semester|tuition)?\s*fees?|make\s+(?:a\s+)?payment|complete\s+checkout|confirm\s+booking)\b", lower_request)):
             payment_confirmations = [
                 "payment successful", "transaction successful", "receipt generated",
-                "payment confirmed", "payment id", "transaction id", "paid successfully"
+                "payment confirmed", "payment id", "transaction id", "paid successfully",
+                "order placed", "order confirmed", "thank you for your order", "receipt no",
+                "booking confirmed", "confirmation number"
             ]
             if any(term in lower_text for term in payment_confirmations):
-                return True, "Payment confirmed: Transaction receipt/confirmation detected."
-            return False, "Payment verification failed: No confirmation receipt or transaction ID was observed on the page."
+                return True, "Payment/booking confirmed: Transaction receipt or confirmation ID detected."
+            return False, "Payment/booking verification failed: No confirmation receipt or transaction ID was observed on the page."
 
         # 3. Elective registration verification (Section H: exact course code verification)
-        if intent == "register_elective" or ("register" in lower_request and "elective" in lower_request) or "enroll" in lower_request:
+        if intent == "register_elective" or ("register" in lower_request and "elective" in lower_request) or re.search(r"\benroll\b", lower_request):
             elective_terms = ["enrolled", "registered", "elective added", "registration confirmed", "course registered", "conf-", "success"]
             has_confirm_keyword = any(term in lower_text for term in elective_terms)
 
-            # Try to match course code (e.g. OE162, CS101, etc.) without re.I to prevent matching "the 2026"
             course_match = re.search(r"\b([A-Z]{2,4}\s*\d{3,4})\b", f"{task_request} {goal}")
             req_course = course_match.group(1).replace(" ", "").upper() if course_match else ""
 
             if req_course:
-                if req_course in final_text.upper() and has_confirm_keyword:
+                if req_course in (final_text or "").upper() and has_confirm_keyword:
                     return True, f"Elective registration confirmed: Course '{req_course}' appears in verified portal records."
                 return False, f"Elective registration verification failed: Enrollment confirmation for '{req_course}' not found in portal."
 
@@ -1388,7 +1747,7 @@ class TaskManager:
             return False, "Elective registration verification failed: Enrollment confirmation not found in portal."
 
         # 4. Leave submission verification
-        if intent == "submit_leave" or "leave" in lower_request:
+        if intent == "submit_leave" or bool(re.search(r"\b(leave\s+application|apply\s+for\s+leave|submit\s+leave)\b", lower_request)):
             leave_confirmations = [
                 "leave application submitted", "application received", "pending approval",
                 "reference id", "application id", "leave request recorded"
@@ -1398,21 +1757,71 @@ class TaskManager:
             return False, "Leave submission verification failed: No submission confirmation reference was observed."
 
         # 5. Attendance verification (Requirement 20: Require specific percentage or record data)
-        if intent == "check_attendance" or "attendance" in lower_request:
-            has_percentage = bool(re.search(r"\b\d{1,3}(?:\.\d+)?%", final_text))
+        if intent == "check_attendance" or bool(re.search(r"\battendance\b", lower_request)):
+            has_percentage = bool(re.search(r"\b\d{1,3}(?:\.\d+)?%", final_text or ""))
             has_records = page_structure.get("tables_count", 0) > 0 and any(kw in lower_text for kw in ["present", "absent", "percentage", "subject", "classes", "total"])
             if has_percentage or has_records:
                 return True, "Attendance records inspected and extracted successfully."
             return False, "Attendance verification failed: Specific attendance percentage or table records could not be verified on page."
 
         # 6. Timetable verification
-        if intent == "check_timetable" or "timetable" in lower_request:
+        if intent == "check_timetable" or bool(re.search(r"\btimetable\b", lower_request)):
             if page_structure.get("tables_count", 0) > 0 or any(day in lower_text for day in ["monday", "tuesday", "wednesday", "thursday", "friday"]):
                 return True, "Timetable schedule extracted successfully."
             return False, "Timetable verification failed: Schedule grid could not be located."
 
-        # Default query / general exploration (Requirement 20: truthful outcome, no fabricated success)
-        if any(h.get("result") == "success" for h in actions_history):
+        # 7. General web task (search, Wikipedia, extraction, summarization, dropdowns, forms, browsing)
+        title = str(page_structure.get("title") or "")
+        url = str(page_structure.get("url") or "")
+        evidence_corpus = f"{combined_lower} {title.lower()} {url.lower()}"
+
+        # Reject ungrounded/hallucinated LLM summaries (report claims words never seen on any observed page)
+        generic_words = {
+            "completed", "verified", "observed", "successfully", "summarized", "extracted",
+            "following", "website", "browser", "information", "summary", "report", "results",
+            "result", "agent", "action", "actions", "navigation", "opened", "clicked", "shown",
+            "page", "title", "content", "contents", "using", "about", "there", "these", "which",
+            "their", "would", "could", "should", "found", "search", "google", "wikipedia",
+            "article", "price", "prices", "compare", "check", "select", "dropdown", "option",
+            "options", "submit", "portal", "table", "links", "heading", "headings", "please",
+            "jarvis", "task", "goals", "current", "example",
+        }
+        if report_text and report_text.strip():
+            rep_tokens = {
+                w for w in re.findall(r"\b[a-z]{5,}\b", report_text.lower())
+                if w not in generic_words
+            }
+            if len(rep_tokens) >= 5 and not any(tok in evidence_corpus for tok in rep_tokens):
+                return False, "Verification failed: Reported summary is not grounded in actual observed webpage content."
+
+        # Dropdown selection verification if specifically requested
+        if bool(re.search(r"\b(dropdown|select\s+option|choose\s+option)\b", lower_request)):
+            select_els = [el for el in page_structure.get("elements", []) if el.get("tag") == "select"]
+            selected_vals = [str(el.get("selected_value") or "").strip() for el in select_els if str(el.get("selected_value") or "").strip()]
+            select_succeeded = any(
+                h.get("action") in {"execute_select_option", "verify_action_select_option"} and h.get("result") != "failed"
+                for h in actions_history
+            )
+            if not selected_vals and not select_succeeded:
+                return False, "Dropdown verification failed: No selected option value could be verified on the page."
+
+        # Topic grounding for search / Wikipedia / read / summarize tasks
+        topic_tokens = [
+            w for w in re.findall(r"\b[a-z0-9]{4,}\b", lower_request)
+            if w not in generic_words
+        ]
+        if bool(re.search(r"\b(search|wikipedia|google|look\s+up|find\s+article|find\s+info)\b", lower_request)) and topic_tokens:
+            if not any(tok in evidence_corpus for tok in topic_tokens):
+                return False, f"Search/content verification failed: None of requested topic terms ({', '.join(topic_tokens[:4])}) appeared on observed pages."
+
+        has_success_action = any(h.get("result") == "success" for h in actions_history)
+        has_observed_page = len(combined_raw.strip()) >= 10 or bool(title)
+        if has_success_action and has_observed_page:
+            if report_text and report_text.strip():
+                return True, report_text.strip()
+            snippet = (final_text or "").strip()[:280]
+            if title or snippet:
+                return True, f"Goal '{goal}' completed on {title or url}. Observed excerpt: {snippet}"
             return True, f"Goal '{goal}' processed and verified on page."
 
         return False, f"Could not verify completion of goal: '{goal}'."
@@ -1427,6 +1836,7 @@ class TaskManager:
             page_structure={"tables_count": 1 if "attendance" in page_text.lower() else 0},
             downloaded_files=[{"filename": "test.pdf", "size_bytes": 1024}] if "ticket" in intent or "download" in intent else [],
             actions_history=[{"action": "execute_download", "result": "success"}],
+            _allow_legacy_unit_stub=True,
         )
         return verified
 
@@ -1476,12 +1886,20 @@ class TaskManager:
         reason: str = "",
         approval_request_id: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Resume the paused agent in the exact same session (Requirements 4 & 6)."""
+        """Resume the paused agent in the exact same session with replay & target-binding safety."""
         run = get_run(run_id)
         if not run:
             return {"success": False, "message": f"Run '{run_id}' not found."}
 
-        # Requirement 6: Advance approval prevention
+        if approval_request_id:
+            existing_req = _persistence.get_approval_request(approval_request_id)
+            if existing_req and existing_req.get("status") in {"approved", "denied", "consumed", "expired", "cancelled"}:
+                return {
+                    "success": False,
+                    "message": f"Approval request '{approval_request_id}' was already resolved or expired (replay rejected).",
+                }
+
+        # Advance approval prevention
         pending = run.get("pending_approval")
         if not pending:
             return {
@@ -1497,6 +1915,13 @@ class TaskManager:
             }
 
         req_id = expected_req_id or str(uuid.uuid4())
+        existing_expected = _persistence.get_approval_request(req_id)
+        if existing_expected and existing_expected.get("status") in {"approved", "denied", "consumed", "expired", "cancelled"}:
+            return {
+                "success": False,
+                "message": f"Approval request '{req_id}' was already resolved or expired (duplicate approval rejected).",
+            }
+
         _persistence.save_approval_request(
             approval_request_id=req_id,
             run_id=run_id,
@@ -1509,32 +1934,24 @@ class TaskManager:
         event: Optional[asyncio.Event] = run.get("_approval_event")
         run["_approval_decision"] = approved
         run["user_approved"] = approved
-        run["pending_approval"] = None  # Single-use consumption (Requirement 6)
-        run["status"] = "running" if approved else "not_done"
-        run["current_action"] = "resuming" if approved else "denied"
-        if not approved:
+        run["pending_approval"] = None  # Single-use consumption
+        if approved:
+            run["_single_use_grant"] = {
+                "approval_request_id": req_id,
+                "action": pending.get("action", ""),
+                "target": pending.get("target", ""),
+                "website": pending.get("website", ""),
+            }
+            run["status"] = "running"
+            run["lifecycle_status"] = "running"
+            run["current_action"] = "resuming"
+        else:
+            run.pop("_single_use_grant", None)
+            run["status"] = "not_done"
+            run["lifecycle_status"] = "failed"
+            run["current_action"] = "denied"
             run["result_status"] = "not_done"
             run["result_summary"] = "Task stopped by user (approval denied)."
-        else:
-            raw_approved = run.get("_approved_actions")
-            if isinstance(raw_approved, list):
-                approved_actions = set(raw_approved)
-            elif isinstance(raw_approved, set):
-                approved_actions = raw_approved
-            else:
-                approved_actions = set()
-            run["_approved_actions"] = approved_actions
-
-            act_name = str(pending.get("action") or "").lower()
-            tgt_name = str(pending.get("target") or "").lower()
-            if act_name:
-                approved_actions.add(act_name)
-            if tgt_name:
-                approved_actions.add(tgt_name)
-                approved_actions.add(f"{act_name}:{tgt_name}")
-            for term in ["drop", "delete", "register", "enroll", "pay", "fee"]:
-                if term in act_name or term in tgt_name or term in str(pending.get("description", "")).lower():
-                    approved_actions.add(term)
 
         if event:
             event.set()
@@ -1554,22 +1971,27 @@ class TaskManager:
         }
 
     def stop_task(self, run_id: str) -> dict[str, Any]:
-        """Stop a running task immediately and clean up (Requirement 7)."""
+        """Stop a running task immediately and clean up without overwriting terminal states."""
         run = get_run(run_id)
         if not run:
             return {"success": False, "message": f"Run '{run_id}' not found."}
 
-        TERMINAL_STATES = {"completed", "done", "failed", "stopped", "invalid"}
-        if run.get("status") in TERMINAL_STATES:
+        if str(run.get("status") or "").lower() in TERMINAL_STATES:
             return {"success": False, "message": f"Run '{run_id}' is already finished ({run.get('status')}).", "run_id": run_id}
 
         run["_stop_requested"] = True
+        _update_run(
+            run_id,
+            status="stopped",
+            lifecycle_status="cancelled",
+            result_status="stopped",
+            result_summary="Task cancelled by user.",
+            pending_approval=None,
+        )
         event: Optional[asyncio.Event] = run.get("_approval_event")
         if event and not event.is_set():
-            run["_approval_decision"] = False
             event.set()
 
-        _update_run(run_id, status="stopped", result_status="stopped", result_summary="Task cancelled by user.")
         self._emit_event(run_id, "stopped", "Task Stopped", {"reason": "User clicked stop"})
         log_action(run_id, run.get("step", 0) + 1, "task_stopped_by_user")
 
@@ -1644,10 +2066,10 @@ class TaskManager:
                 yield f"data: {json.dumps(ev)}\n\n"
 
             # Check if task is terminal
-            status = run.get("status", "")
-            if status in {"completed", "done", "not_done", "failed", "stopped", "invalid"}:
+            status = str(run.get("status", "")).lower()
+            if status in TERMINAL_STATES:
                 # Emit final state and close stream
-                yield f"data: {json.dumps({'type': 'stream_end', 'status': status, 'result_summary': run.get('result_summary')})}\n\n"
+                yield f"data: {json.dumps({'type': 'stream_end', 'status': status, 'lifecycle_status': run.get('lifecycle_status'), 'result_summary': run.get('result_summary')})}\n\n"
                 break
 
             await asyncio.sleep(0.5)

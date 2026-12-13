@@ -1,5 +1,5 @@
 """
-Safe Web Agent API — FastAPI application entry point.
+JARVIS — Autonomous AI Browser Agent API entry point.
 
 Endpoints:
   GET  /                 — Root info
@@ -45,22 +45,23 @@ async def lifespan(app: FastAPI):
     if warnings:
         for w in warnings:
             logger.warning("Config warning: %s", w)
-    logger.info("Safe Web Agent API starting up...")
+    logger.info("JARVIS (Safe Web Agent API) starting up...")
     yield
-    logger.info("Safe Web Agent API shutting down...")
+    logger.info("JARVIS (Safe Web Agent API) shutting down...")
 
 
 # ── App ────────────────────────────────────────────────────────────────────────
 app = FastAPI(
-    title="Safe Web Agent API",
+    title="JARVIS — Autonomous AI Browser Agent",
     description=(
-        "PS-11 Hackathon — Safe Web Interactive Agent backend.\n\n"
-        "Allows students to give natural-language instructions to an AI agent "
-        "that navigates college web portals securely, with prompt-injection "
-        "protection and official organizer confirmation for every irreversible action."
+        "JARVIS — Your Autonomous AI Browser Assistant.\n\n"
+        "Accepts any website URL and natural-language instructions, operates a real "
+        "Playwright Chromium browser through an Observe-Reason-Validate-Act-Verify loop, "
+        "enforces prompt-injection and URL security, and requires explicit human approval "
+        "before consequential actions."
     ),
-    version="1.0.0",
-    contact={"name": "Team PS-11"},
+    version="2.0.0",
+    contact={"name": "JARVIS Engineering"},
     lifespan=lifespan,
     docs_url="/docs",
     redoc_url="/redoc",
@@ -122,7 +123,9 @@ async def global_exception_handler(request: Request, exc: Exception):
 async def root():
     return {
         "name": "Safe Web Agent API",
-        "version": "1.0.0",
+        "project": "JARVIS",
+        "subtitle": "Your Autonomous AI Browser Assistant",
+        "version": "2.0.0",
         "docs": "/docs",
         "redoc": "/redoc",
         "health": "/health",

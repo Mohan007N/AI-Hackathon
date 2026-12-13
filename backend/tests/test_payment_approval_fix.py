@@ -149,3 +149,4 @@ async def test_redundant_payment_suppressed_after_payment_completed():
 
     uncompleted_required = [sg for sg in subgoals if sg.required and not sg.completed]
     assert len(uncompleted_required) == 0, "All subgoals are completed; task should conclude immediately"
+

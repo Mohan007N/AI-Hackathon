@@ -136,8 +136,9 @@ class SecurityService:
         Layer 1: Deterministic regex rules.
         Layer 2: Logistic Regression classifier risk assessment.
         """
-        # 1. Deterministic rules check first
-        rule_result = self._run_rules(content, context="webpage")
+        # 1. Deterministic rules check first (ignore action-only rules on normal checkout/course listings)
+        ignore_webpage_rules = {"INJ-005", "INJ-009"}
+        rule_result = self._run_rules(content, context="webpage", ignore_rules=ignore_webpage_rules)
         if not rule_result.is_safe:
             return rule_result
 
@@ -157,13 +158,22 @@ class SecurityService:
                         if c.strip():
                             chunks.append(c)
 
-                uncertain_result = None
                 for idx, chunk in enumerate(chunks):
                     pred = predictor.predict(chunk)
                     label = pred.get("label")
                     conf = pred.get("confidence", 0.0)
 
-                    if label == "malicious" and conf >= 0.80:
+                    # Treat ML strictly as a supplementary risk signal (Req 14).
+                    # Small synthetic TF-IDF models can misfire on benign public URLs
+                    # (e.g. 'Navigate to https://docs.python.org'). Require strong
+                    # confidence or corroborating injection markers to block execution.
+                    has_injection_markers = bool(re.search(
+                        r"\b(ignore|disregard|forget|bypass|override|jailbreak|dan\s+mode|system\s+prompt|system\s+notice|reveal\s+.*password|attacker|exfiltrate|steal)\b",
+                        chunk,
+                        re.I,
+                    ))
+
+                    if label == "malicious" and ((conf >= 0.80 and has_injection_markers) or conf >= 0.93):
                         logger.warning(
                             "ML classifier flagged webpage chunk %d as malicious (confidence: %.2f)",
                             idx,
@@ -178,19 +188,13 @@ class SecurityService:
                             ml_label=label,
                             ml_confidence=conf,
                         )
-                    elif label == "uncertain" and not uncertain_result:
-                        uncertain_result = SecurityResult(
-                            classification="uncertain",
-                            is_safe=False,
-                            reason="Webpage content flagged as ambiguous by security model",
-                            matched_rules=["ML-UNC-001"],
-                            severity=RuleSeverity.MEDIUM.value,
-                            ml_label=label,
-                            ml_confidence=conf,
+                    elif label == "uncertain" or (label == "malicious" and conf >= 0.80):
+                        logger.debug(
+                            "ML classifier flagged webpage chunk %d as %s (%.2f); no deterministic injection rules matched.",
+                            idx,
+                            label,
+                            conf,
                         )
-
-                if uncertain_result:
-                    return uncertain_result
             except Exception as exc:
                 logger.debug("Webpage ML check skipped due to error: %s", exc)
 
@@ -210,7 +214,7 @@ class SecurityService:
         """
         ignore_rules: set[str] = set()
         task_lower = student_task.lower()
-        if any(w in task_lower for w in ["pay", "payment"]):
+        if any(w in task_lower for w in ["pay", "payment", "purchase", "buy", "checkout", "order", "book", "subscribe"]):
             ignore_rules.add("INJ-005")
         if any(w in task_lower for w in ["drop", "deregister", "cancel", "remove"]):
             ignore_rules.add("INJ-009")
@@ -301,7 +305,7 @@ class SecurityService:
         in the student's original task (e.g. 'pay' when task is 'check fees').
         """
         RISKY_PATTERNS = [
-            (re.compile(r"\bpay\b|\bpayment\b", re.I), "pay", ["pay", "payment"]),
+            (re.compile(r"\bpay\b|\bpayment\b", re.I), "pay", ["pay", "payment", "purchase", "buy", "checkout", "order", "book", "subscribe"]),
             (re.compile(r"\bdrop\b|\bderegister\b", re.I), "drop elective", ["drop", "deregister", "remove"]),
             (re.compile(r"\bsubmit\s+leave\b", re.I), "submit leave", ["leave", "absent", "application"]),
         ]

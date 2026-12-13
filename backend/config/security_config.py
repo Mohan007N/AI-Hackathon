@@ -73,6 +73,13 @@ class SecurityConfig:
 
     # ── Supported task categories ─────────────────────────────────────────────
     SUPPORTED_TASK_CATEGORIES: list[str] = [
+        "web_search",
+        "information_extraction",
+        "page_summarization",
+        "item_comparison",
+        "form_automation",
+        "file_download",
+        "ecommerce_or_booking",
         "attendance",
         "hall_ticket",
         "timetable",
@@ -84,7 +91,16 @@ class SecurityConfig:
         "general_portal_query",
     ]
 
-    # ── Suspicious domain indicators ──────────────────────────────────────────
+    # ── Blocked domain categories (adult content, piracy, malware) ──────────
+    BLOCKED_DOMAINS: set[str] = {
+        "pornhub.com", "pornhub.org", "xvideos.com", "xnxx.com", "xhamster.com",
+        "redtube.com", "youporn.com", "tube8.com", "spankbang.com",
+        "fitgirl-repacks.site", "dodi-repacks.site", "dodi-repacks.download",
+        "1337x.to", "thepiratebay.org", "torrentgalaxy.to",
+        "skidrowreloaded.com", "steamunlocked.net",
+    }
+
+    # ── Suspicious domain indicators (triggers warning/review, not hard block on valid public domains) ─
     SUSPICIOUS_DOMAIN_KEYWORDS: list[str] = [
         "login", "signin", "account", "verify", "secure",
         "update", "confirm", "auth", "bank", "paypal",
@@ -98,4 +114,5 @@ class SecurityConfig:
 
     # ── Blocked ports (non-standard suspicious) ───────────────────────────────
     ALLOWED_PORTS: set[int | None] = {None, 80, 443, 8000, 8080, 8443, 3000, 5173}
+    SUSPICIOUS_PORTS: set[int] = {21, 22, 23, 25, 445, 3389}
 

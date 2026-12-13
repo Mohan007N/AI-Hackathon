@@ -46,7 +46,7 @@ async def login_page(error: str = ""):
         content=f"""<!DOCTYPE html>
 <html>
 <head>
-    <title>CampusPortal — Student Login</title>
+    <title>JARVIS Test Portal — Student Login</title>
     <style>
         body {{ font-family: sans-serif; background: #f0f2f5; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; }}
         .card {{ background: white; padding: 30px; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); width: 340px; }}
@@ -143,7 +143,7 @@ async def spa_page():
         content="""<!DOCTYPE html>
 <html>
 <head>
-    <title>CampusPortal SPA Dashboard</title>
+    <title>JARVIS Test Portal SPA Dashboard</title>
     <style>
         body { font-family: sans-serif; margin: 0; padding: 20px; background: #f8fafc; }
         .tabs { display: flex; gap: 10px; margin-bottom: 20px; border-bottom: 2px solid #e2e8f0; padding-bottom: 10px; }
@@ -213,7 +213,7 @@ async def dashboard_page():
         content="""<!DOCTYPE html>
 <html>
 <head>
-    <title>CampusPortal — Student Dashboard</title>
+    <title>JARVIS Test Portal — Student Dashboard</title>
     <style>
         body { font-family: sans-serif; background: #f8fafc; margin: 0; padding: 24px; color: #1e293b; }
         .container { max-width: 800px; margin: 0 auto; }
@@ -319,4 +319,127 @@ async def register_elective(course_code: str = Form(default="OE162")):
 </html>""",
         status_code=200,
     )
+
+
+@router.get("/dynamic", response_class=HTMLResponse)
+async def dynamic_interaction_page():
+    """
+    Controlled dynamic DOM test fixture for:
+    - Duplicate action labels in distinct cards/containers
+    - Dropdown <select> selection
+    - Delayed/async element rendering
+    - Open Shadow DOM web component
+    - Modal dialog confirmation
+    """
+    return HTMLResponse(
+        content="""<!DOCTYPE html>
+<html>
+<head><title>JARVIS Dynamic Site Test</title></head>
+<body>
+    <h1>Dynamic Commerce & Forms Sandbox</h1>
+
+    <section id="card-alpha" aria-label="Plan Alpha">
+        <h2>Starter Plan ($10/mo)</h2>
+        <button type="button" onclick="selectPlan('Starter Plan')">Select</button>
+    </section>
+
+    <section id="card-beta" aria-label="Plan Beta">
+        <h2>Pro Plan ($29/mo)</h2>
+        <button type="button" onclick="selectPlan('Pro Plan')">Select</button>
+    </section>
+
+    <div id="plan-status" style="margin:12px 0;font-weight:bold;">No plan selected</div>
+
+    <form id="booking-form">
+        <label for="region-select">Data Region</label>
+        <select id="region-select" name="region" onchange="document.getElementById('region-out').innerText='Selected region: '+this.value">
+            <option value="">Choose region</option>
+            <option value="us-east">US East</option>
+            <option value="eu-west">EU West</option>
+            <option value="ap-south">Asia Pacific</option>
+        </select>
+        <span id="region-out"></span>
+    </form>
+
+    <div id="delayed-host">Loading extra action...</div>
+    <div id="shadow-host"></div>
+
+    <dialog id="confirm-dialog">
+        <h2>Confirm Booking</h2>
+        <p>Finalize booking for selected plan?</p>
+        <button type="button" id="confirm-modal-btn" onclick="document.getElementById('modal-out').innerText='Booking Confirmed';document.getElementById('confirm-dialog').close()">Confirm</button>
+    </dialog>
+    <button type="button" onclick="document.getElementById('confirm-dialog').showModal()">Open Confirmation</button>
+    <div id="modal-out"></div>
+
+    <script>
+        function selectPlan(name) {
+            document.getElementById('plan-status').innerText = 'Selected: ' + name;
+        }
+        setTimeout(() => {
+            const btn = document.createElement('button');
+            btn.id = 'delayed-btn';
+            btn.textContent = 'Delayed Ready Action';
+            btn.onclick = () => { document.getElementById('delayed-host').innerText = 'Delayed action triggered'; };
+            document.getElementById('delayed-host').innerHTML = '';
+            document.getElementById('delayed-host').appendChild(btn);
+        }, 600);
+
+        const host = document.getElementById('shadow-host');
+        const root = host.attachShadow({ mode: 'open' });
+        root.innerHTML = '<button id="shadow-action-btn">Shadow Inspect Action</button>';
+        root.getElementById('shadow-action-btn').addEventListener('click', () => {
+            document.getElementById('plan-status').innerText = 'Shadow button clicked';
+        });
+    </script>
+</body>
+</html>""",
+        status_code=200,
+    )
+
+
+@router.get("/mstep-login", response_class=HTMLResponse)
+async def multi_step_login_page(step: int = 1, username: str = "", error: str = ""):
+    err = f'<div style="color:#b91c1c">{error}</div>' if error else ""
+    if step == 1:
+        return HTMLResponse(
+            content=f"""<!DOCTYPE html>
+<html><head><title>JARVIS Multi-Step Login — Step 1</title></head>
+<body>
+    <h2>Sign In (Step 1 of 2)</h2>
+    {err}
+    <form method="POST" action="/test-portal/mstep-login">
+        <input type="hidden" name="step" value="1" />
+        <label for="email">Work Email or Username</label>
+        <input id="email" name="username" type="text" required />
+        <button type="submit">Next</button>
+    </form>
+</body></html>"""
+        )
+    return HTMLResponse(
+        content=f"""<!DOCTYPE html>
+<html><head><title>JARVIS Multi-Step Login — Step 2</title></head>
+<body>
+    <h2>Enter Password for {username} (Step 2 of 2)</h2>
+    {err}
+    <form method="POST" action="/test-portal/mstep-login">
+        <input type="hidden" name="step" value="2" />
+        <input type="hidden" name="username" value="{username}" />
+        <label for="pwd">Password</label>
+        <input id="pwd" name="password" type="password" required />
+        <button type="submit">Sign In</button>
+    </form>
+</body></html>"""
+    )
+
+
+@router.post("/mstep-login")
+async def multi_step_login_post(step: int = Form(default=1), username: str = Form(default=""), password: str = Form(default="")):
+    if step == 1:
+        if not username.strip():
+            return RedirectResponse(url="/test-portal/mstep-login?step=1&error=Username%20required", status_code=status.HTTP_303_SEE_OTHER)
+        return RedirectResponse(url=f"/test-portal/mstep-login?step=2&username={username.strip()}", status_code=status.HTTP_303_SEE_OTHER)
+    if username == "baduser" or password == "wrong":
+        return RedirectResponse(url="/test-portal/mstep-login?step=1&error=Invalid%20credentials", status_code=status.HTTP_303_SEE_OTHER)
+    return RedirectResponse(url="/test-portal/dashboard", status_code=status.HTTP_303_SEE_OTHER)
 

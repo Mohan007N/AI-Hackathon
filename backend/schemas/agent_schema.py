@@ -37,9 +37,27 @@ class StepActionDecision(BaseModel):
     target_element: Optional[str] = Field(None, description="Semantic description, text, or element_id (e.g. elem_1)")
     target_value: Optional[str] = Field(None, description="Input value for forms (never credentials)")
     reasoning: str = Field(..., description="Justification for this action")
+    subgoal_id: Optional[str] = Field(None, description="Target subgoal ID associated with this action")
+    expected_result: Optional[str] = Field(None, description="Expected page/state change after executing this action")
     is_irreversible: bool = Field(False, description="Whether this action requires human confirmation")
     is_task_complete: bool = Field(False, description="Whether the goal has been achieved")
     subgoal_id_completed: Optional[str] = Field(None, description="ID of subgoal completed by this action, if any")
+
+    def model_post_init(self, __context: Any) -> None:
+        if self.subgoal_id_completed and not self.subgoal_id:
+            self.subgoal_id = self.subgoal_id_completed
+
+    @property
+    def action(self) -> str:
+        return self.action_type
+
+    @property
+    def target(self) -> Optional[str]:
+        return self.target_element
+
+    @property
+    def value(self) -> Optional[str]:
+        return self.target_value
 
 
 class AgentExecuteRequest(BaseModel):

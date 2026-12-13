@@ -1,5 +1,5 @@
 """
-Global pytest configuration and fixtures for CampusPilot backend test suite.
+Global pytest configuration and fixtures for JARVIS backend test suite.
 Provides local mock portal lifecycle fixtures, test client, and environment configurations.
 """
 

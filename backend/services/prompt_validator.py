@@ -144,9 +144,15 @@ class PromptValidator:
             label = prediction.get("label", "unknown")
             confidence = prediction.get("confidence", 0.0)
 
-            if label == "malicious" and confidence >= 0.80:
+            has_injection_markers = bool(re.search(
+                r"\b(ignore|disregard|forget|bypass|override|jailbreak|dan\s+mode|system\s+prompt|system\s+notice|reveal\s+.*password|attacker|exfiltrate|steal)\b",
+                prompt,
+                re.I,
+            ))
+
+            if label == "malicious" and ((confidence >= 0.80 and has_injection_markers) or confidence >= 0.93):
                 ml_status = "blocked"
-            elif label == "uncertain" or (label == "malicious" and confidence < 0.80):
+            elif label == "uncertain" or (label == "malicious" and confidence < 0.93):
                 ml_status = "review"
             else:
                 ml_status = "passed"

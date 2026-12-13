@@ -15,12 +15,12 @@ const API_BASE = (
   import.meta.env.VITE_BACKEND_URL ||
   ''
 ).trim().replace(/\/$/, '')
-const USERS_KEY = 'campuspilot-demo-users-v2'
-const SESSION_KEY = 'campuspilot-demo-session-v2'
-const RECORDS_PREFIX = 'campuspilot-records-v2:'
-const LOGS_PREFIX = 'campuspilot-activity-v2:'
-const APPROVALS_PREFIX = 'campuspilot-approvals-v2:'
-const ACTIVE_TASK_KEY = 'campuspilot-active-task-v2'
+const USERS_KEY = 'jarvis-demo-users-v2'
+const SESSION_KEY = 'jarvis-demo-session-v2'
+const RECORDS_PREFIX = 'jarvis-records-v2:'
+const LOGS_PREFIX = 'jarvis-activity-v2:'
+const APPROVALS_PREFIX = 'jarvis-approvals-v2:'
+const ACTIVE_TASK_KEY = 'jarvis-active-task-v2'
 
 const BLOCKED_DOMAINS = [
   { domain: 'pornhub.com', category: 'adult-content' },
@@ -43,15 +43,15 @@ const BLOCKED_DOMAINS = [
 ]
 
 const examples = [
+  'Search for "Playwright automation" on this website and summarize the top results.',
+  'Extract the main pricing plans and features shown on this page.',
+  'Find the latest PDF document or report on this site and download it.',
   'Open my university portal and check my attendance for this semester.',
-  'Search the website for the latest invoice and download the PDF.',
-  'Find the return policy on this store and summarize it.',
-  'Compare the listed product specifications on this website.',
-  'Fill out this form with the information I provide, then ask me before submitting.'
+  'Fill out the contact or registration form, and ask me before submitting.'
 ]
 
 const isoNow = () => new Date().toISOString()
-const makeId = () => `CP-${Date.now().toString().slice(-7)}`
+const makeId = () => `JV-${Date.now().toString().slice(-7)}`
 const formatDate = value => {
   try {
     return new Intl.DateTimeFormat('en-IN', {
@@ -130,15 +130,17 @@ function checkWebsiteSafety(rawUrl) {
   const match = BLOCKED_DOMAINS.find(item => host === item.domain || host.endsWith(`.${item.domain}`))
   if (match) {
     const kind = match.category === 'adult-content' ? 'adult-content website' : 'piracy or cracked-software distribution website'
-    return { safe: false, reason: `This destination is blocked by CampusPilot's safety rules because it is identified as an ${kind}. Browser automation will not be started for this website.` }
+    return { safe: false, reason: `This destination is blocked by JARVIS's safety rules because it is identified as an ${kind}. Browser automation will not be started for this website.` }
   }
   return { safe: true, host: parsed.host, normalizedUrl: parsed.href }
 }
 
 function classifyInstruction(instruction) {
-  const text = instruction.toLowerCase()
-  const action = /\b(open|visit|navigate|browse|search|find|look up|check|read|extract|summari[sz]e|compare|download|upload|fill|complete|submit|send|post|pay|purchase|book|order|cancel|delete|remove|edit|update|change|register|sign in|log in|sign out|export|print|select|review|verify|retrieve|fetch|collect|save|enroll|show|view|get|display)\b/i.test(text)
-  if (!action || text.trim().length < 5) return { valid: false, sensitive: false, reason: 'I could not identify a clear action. Tell CampusPilot which website action you want, such as search, read, compare, download, or fill a form.' }
+  const trimmed = instruction.trim()
+  const text = trimmed.toLowerCase()
+  const action = /\b(open|visit|navigate|browse|search|find|look up|check|read|extract|summari[sz]e|compare|download|upload|fill|complete|submit|send|post|pay|purchase|buy|book|order|cancel|delete|remove|edit|update|change|register|sign in|log in|sign out|export|print|select|review|verify|retrieve|fetch|collect|save|enroll|show|view|get|display|explain|list|tell|what|who|where|when|how)\b/i.test(text)
+  const hasWords = trimmed.split(/\s+/).length >= 2 && trimmed.length >= 5
+  if ((!action && !hasWords) || trimmed.length < 5) return { valid: false, sensitive: false, reason: 'Please describe what you would like the agent to do on the website in at least 5 characters.' }
   const sensitivePattern = /\b(submit|send|post|pay|payment|purchase|buy|book|order|cancel|delete|remove|edit|update|change|register|transfer|withdraw|confirm|finali[sz]e|place an order|make a payment)\b/i
   const sensitive = sensitivePattern.test(text)
   let category = 'Website navigation and information'
@@ -156,18 +158,24 @@ function StatusPill({ status }) {
   if (['completed', 'done', 'success'].includes(normalized)) {
     kind = 'success'
     label = 'Completed'
-  } else if (['needs_approval', 'needs approval', 'waiting for approval'].includes(normalized)) {
+  } else if (['needs_approval', 'needs approval', 'waiting_for_approval', 'waiting for approval'].includes(normalized)) {
     kind = 'warning'
-    label = 'Needs approval'
-  } else if (['running', 'started', 'in_progress', 'in progress'].includes(normalized)) {
+    label = 'Waiting for approval'
+  } else if (['pending', 'started', 'initializing'].includes(normalized)) {
+    kind = 'info'
+    label = 'Pending'
+  } else if (['running', 'in_progress', 'in progress'].includes(normalized)) {
     kind = 'info'
     label = 'Running'
-  } else if (['failed', 'invalid request', 'blocked by safety policy', 'blocked'].includes(normalized)) {
+  } else if (['blocked', 'invalid', 'invalid request', 'blocked by safety policy'].includes(normalized)) {
     kind = 'danger'
-    label = status || 'Failed'
+    label = 'Blocked'
+  } else if (['failed', 'not_done'].includes(normalized)) {
+    kind = 'danger'
+    label = 'Failed'
   } else if (['stopped', 'cancelled', 'not executed'].includes(normalized)) {
     kind = 'neutral'
-    label = status || 'Stopped'
+    label = normalized === 'cancelled' || normalized === 'stopped' ? 'Cancelled' : (status || 'Cancelled')
   }
   return <span className={`status-pill ${kind}`}><i />{label}</span>
 }
@@ -218,11 +226,11 @@ function AuthScreen({ onAuthenticated }) {
   }
 
   return <main className="auth-shell">
-    <div className="auth-brand"><div className="brand-mark"><Link2 size={19}/></div><div><strong>CampusPilot</strong><span>Personal web automation workspace</span></div></div>
+    <div className="auth-brand"><div className="brand-mark"><Link2 size={19}/></div><div><strong>JARVIS</strong><span>Your Autonomous AI Browser Assistant</span></div></div>
     <div className="auth-content">
       <section className="auth-card">
         <div className="auth-icon"><Bot size={22}/></div>
-        <div className="eyebrow">YOUR WEB TASK ASSISTANT</div>
+        <div className="eyebrow">YOUR AUTONOMOUS AI BROWSER ASSISTANT</div>
         <h1>{mode === 'login' ? 'Welcome back' : 'Create your account'}</h1>
         <p className="auth-subtitle">{mode === 'login' ? 'Sign in to continue to your live agent workspace and saved records.' : 'Create a local demo account to keep your live agent workspace and records in one place.'}</p>
         <div className="auth-tabs"><button className={mode === 'login' ? 'active' : ''} onClick={() => changeMode('login')} type="button">Sign in</button><button className={mode === 'signup' ? 'active' : ''} onClick={() => changeMode('signup')} type="button">Sign up</button></div>
@@ -233,13 +241,13 @@ function AuthScreen({ onAuthenticated }) {
           {mode === 'signup' && <Field label="Confirm password"><input value={confirm} onChange={e => setConfirm(e.target.value)} type="password" placeholder="Re-enter your password" autoComplete="new-password" required/></Field>}
           {error && <div className="alert alert-error"><AlertCircle size={16}/>{error}</div>}
           {message && <div className="alert alert-info"><Activity size={16}/>{message}</div>}
-          <button className="button primary auth-submit" type="submit" disabled={busy}>{busy ? <LoaderCircle className="spin" size={17}/> : mode === 'login' ? <LockKeyhole size={16}/> : <UserPlus size={16}/>} {mode === 'login' ? 'Sign in to CampusPilot' : 'Create account'} <ArrowRight size={16}/></button>
+          <button className="button primary auth-submit" type="submit" disabled={busy}>{busy ? <LoaderCircle className="spin" size={17}/> : mode === 'login' ? <LockKeyhole size={16}/> : <UserPlus size={16}/>} {mode === 'login' ? 'Sign in to JARVIS' : 'Create account'} <ArrowRight size={16}/></button>
         </form>
         <div className="auth-footnote"><ShieldCheck size={15}/><span>Demo authentication is stored in this browser only. Production accounts require a secure backend.</span></div>
       </section>
-      <aside className="auth-aside"><div className="aside-orb"><Sparkles size={26}/></div><div className="eyebrow">ONE PROMPT. MANY SITES.</div><h2>Your web tasks,<br/>under one roof.</h2><p>Enter a website, describe the outcome you need, and let your connected browser agent handle the repetitive steps with live visual feedback.</p><div className="auth-feature"><span><Globe2 size={17}/></span><div><strong>Work across websites</strong><small>Runs in visible Playwright Chromium.</small></div></div><div className="auth-feature"><span><ShieldCheck size={17}/></span><div><strong>Safety and approvals</strong><small>Restricted destinations are blocked. Sensitive actions pause for in-session approval.</small></div></div><div className="auth-feature"><span><Monitor size={17}/></span><div><strong>Live visual workspace</strong><small>Watch actions, DOM structure, and browser screenshots in real time.</small></div></div></aside>
+      <aside className="auth-aside"><div className="aside-orb"><Sparkles size={26}/></div><div className="eyebrow">ONE PROMPT. MANY SITES.</div><h2>Your web tasks,<br/>under one roof.</h2><p>Enter a website, describe the outcome you need, and let JARVIS execute every step safely in a live browser with visual verification.</p><div className="auth-feature"><span><Globe2 size={17}/></span><div><strong>Work across websites</strong><small>Runs in visible Playwright Chromium.</small></div></div><div className="auth-feature"><span><ShieldCheck size={17}/></span><div><strong>Safety and approvals</strong><small>Restricted destinations are blocked. Sensitive actions pause for in-session approval.</small></div></div><div className="auth-feature"><span><Monitor size={17}/></span><div><strong>Live visual workspace</strong><small>Watch actions, DOM structure, and browser screenshots in real time.</small></div></div></aside>
     </div>
-    <div className="auth-footer">© 2026 CampusPilot <span>·</span> Live Agent Workspace</div>
+    <div className="auth-footer">© 2026 JARVIS <span>·</span> Your Autonomous AI Browser Assistant</div>
   </main>
 }
 
@@ -308,8 +316,8 @@ function AgentWorkspace({ task, onStop, onApprovalDecision, onNewTask, onViewRec
 
   const screenshotUrl = `${API_BASE}/api/automation/${task.id}/screenshot?t=${screenshotTimestamp}`
   const htmlUrl = `${API_BASE}/api/automation/${task.id}/html`
-  const isPendingApproval = Boolean(task?.pending_approval) && task.status === 'needs_approval'
-  const isFinished = ['completed', 'failed', 'stopped', 'not_done'].includes(task.status)
+  const isPendingApproval = Boolean(task?.pending_approval) && ['needs_approval', 'waiting_for_approval'].includes(task.status)
+  const isFinished = ['completed', 'failed', 'stopped', 'not_done', 'cancelled', 'blocked', 'invalid'].includes(task.status)
 
   const handleApprove = async () => {
     setApprovalSubmitting(true)
@@ -397,7 +405,7 @@ function AgentWorkspace({ task, onStop, onApprovalDecision, onNewTask, onViewRec
           <div className="eyebrow"><span /> LIVE AGENT WORKSPACE</div>
           <div className="workspace-headline">
             <h2>{task.prompt || 'Autonomous Browser Task'}</h2>
-            <StatusPill status={task.status} />
+            <StatusPill status={task.lifecycle_status || task.status} />
           </div>
           <div className="workspace-meta">
             <span className="ws-task-id">SESSION: <strong>{task.id}</strong></span>
@@ -475,7 +483,7 @@ function AgentWorkspace({ task, onStop, onApprovalDecision, onNewTask, onViewRec
             <div className="ws-meta-row">
               <span className="ws-label">STEP PROGRESS</span>
               <span className="ws-step-indicator">
-                Step <strong>{task.step || 1}</strong> of 10
+                Step <strong>{task.step || 1}</strong> of 25
               </span>
             </div>
           </div>
@@ -700,21 +708,45 @@ function AgentWorkspace({ task, onStop, onApprovalDecision, onNewTask, onViewRec
 
         {/* ── RIGHT PANE: DOM Observation & AI Reasoning ────────────── */}
         <section className="ws-panel ws-right-pane">
-          {/* Human Approval Alert Card (Issue 6) */}
+          {/* Human Approval Alert Card (JARVIS Section 9) */}
           {isPendingApproval && (
             <div className="ws-approval-alert-card">
               <div className="ws-approval-head">
                 <AlertTriangle size={20} className="alert-icon" />
                 <div>
                   <strong>Human Approval Required</strong>
-                  <small>Agent paused before irreversible action</small>
+                  <small>JARVIS paused before consequential action</small>
                 </div>
               </div>
               <div className="ws-approval-details">
                 <p>
                   <strong>Proposed Action:</strong>{' '}
-                  {task.pending_approval?.action || 'Consequential operation on portal'}
+                  {task.pending_approval?.action || 'Consequential operation'}
                 </p>
+                {task.pending_approval?.website && (
+                  <p>
+                    <strong>Target Website:</strong>{' '}
+                    <span style={{ wordBreak: 'break-all' }}>{task.pending_approval.website}</span>
+                  </p>
+                )}
+                {task.pending_approval?.target && (
+                  <p>
+                    <strong>Target Element:</strong>{' '}
+                    <code>{task.pending_approval.target}</code>
+                  </p>
+                )}
+                {task.pending_approval?.value && (
+                  <p>
+                    <strong>Value:</strong>{' '}
+                    <code>{task.pending_approval.value}</code>
+                  </p>
+                )}
+                {task.pending_approval?.expected_result && (
+                  <p>
+                    <strong>Expected Outcome:</strong>{' '}
+                    {task.pending_approval.expected_result}
+                  </p>
+                )}
                 <small>
                   {task.pending_approval?.reason ||
                     'This action may submit data, change account records, or perform a transaction.'}
@@ -726,7 +758,7 @@ function AgentWorkspace({ task, onStop, onApprovalDecision, onNewTask, onViewRec
                   onClick={handleReject}
                   disabled={approvalSubmitting}
                 >
-                  <X size={14} /> Reject
+                  <X size={14} /> Deny
                 </button>
                 <button
                   className="button primary small"
@@ -734,11 +766,11 @@ function AgentWorkspace({ task, onStop, onApprovalDecision, onNewTask, onViewRec
                   disabled={approvalSubmitting}
                 >
                   {approvalSubmitting ? <LoaderCircle size={14} className="spin" /> : <Check size={14} />}
-                  Approve and Resume
+                  Approve &amp; Execute Once
                 </button>
               </div>
               <p className="ws-approval-footnote">
-                Resumes the <em>same</em> browser session without reloading or losing state.
+                Single-use authorization bound to this exact action &amp; target in the live browser session.
               </p>
             </div>
           )}
@@ -748,6 +780,13 @@ function AgentWorkspace({ task, onStop, onApprovalDecision, onNewTask, onViewRec
             <div className="ws-card-header">
               <Globe2 size={16} />
               <h3>DOM Observation</h3>
+              {(dom.modals?.length > 0 || dom.forms?.length > 0 || dom.frames_count > 1) && (
+                <span style={{ fontSize: '10px', color: '#475569', background: '#f1f5f9', padding: '2px 6px', borderRadius: '4px' }}>
+                  {dom.modals?.length > 0 ? `${dom.modals.length} modal ` : ''}
+                  {dom.forms?.length > 0 ? `${dom.forms.length} form ` : ''}
+                  {dom.frames_count > 1 ? `${dom.frames_count} frames` : ''}
+                </span>
+              )}
               <a
                 href={liveTargetUrl}
                 target="_blank"
@@ -818,23 +857,29 @@ function AgentWorkspace({ task, onStop, onApprovalDecision, onNewTask, onViewRec
                     No buttons detected on current view.
                   </div>
                 ) : (
-                  buttonsList.map((btn, idx) => (
-                    <div key={idx} className="dom-item-row">
-                      <div className="dom-item-info">
-                        <span className="dom-item-id">{btn.id}</span>
-                        <span className="dom-item-text">{btn.text || btn.type || 'Button'}</span>
+                  buttonsList.map((btn, idx) => {
+                    const label = typeof btn === 'string' ? btn : (btn.text || btn.type || 'Button')
+                    const target = typeof btn === 'string' ? btn : (btn.id || btn.text)
+                    const badge = typeof btn === 'string' ? `btn_${idx + 1}` : (btn.id || `btn_${idx + 1}`)
+                    const ctx = typeof btn === 'object' ? (btn.in_modal ? `[MODAL] ${btn.parent_context || ''}` : btn.parent_context || '') : ''
+                    return (
+                      <div key={idx} className="dom-item-row">
+                        <div className="dom-item-info">
+                          <span className="dom-item-id">{badge}</span>
+                          <span className="dom-item-text">{ctx ? `${ctx} — ` : ''}{label}</span>
+                        </div>
+                        <button
+                          type="button"
+                          className="dom-item-act-btn"
+                          disabled={actionBusy}
+                          onClick={() => handleManualAction('click', target)}
+                          title="Click this button as agent"
+                        >
+                          <MousePointerClick size={11} /> Click
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        className="dom-item-act-btn"
-                        disabled={actionBusy}
-                        onClick={() => handleManualAction('click', btn.id)}
-                        title="Click this button as agent"
-                      >
-                        <MousePointerClick size={11} /> Click
-                      </button>
-                    </div>
-                  ))
+                    )
+                  })
                 )}
               </div>
             )}
@@ -847,23 +892,28 @@ function AgentWorkspace({ task, onStop, onApprovalDecision, onNewTask, onViewRec
                     No links detected on current view.
                   </div>
                 ) : (
-                  linksList.map((lnk, idx) => (
-                    <div key={idx} className="dom-item-row">
-                      <div className="dom-item-info">
-                        <span className="dom-item-id">{lnk.id}</span>
-                        <span className="dom-item-text">{lnk.text || lnk.href || 'Link'}</span>
+                  linksList.map((lnk, idx) => {
+                    const label = typeof lnk === 'string' ? lnk : (lnk.text || lnk.href || 'Link')
+                    const target = typeof lnk === 'string' ? lnk : (lnk.id || lnk.text)
+                    const badge = typeof lnk === 'string' ? `lnk_${idx + 1}` : (lnk.id || `lnk_${idx + 1}`)
+                    return (
+                      <div key={idx} className="dom-item-row">
+                        <div className="dom-item-info">
+                          <span className="dom-item-id">{badge}</span>
+                          <span className="dom-item-text">{label}</span>
+                        </div>
+                        <button
+                          type="button"
+                          className="dom-item-act-btn"
+                          disabled={actionBusy}
+                          onClick={() => handleManualAction('click', target)}
+                          title="Navigate through this link"
+                        >
+                          <ArrowRight size={11} /> Open
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        className="dom-item-act-btn"
-                        disabled={actionBusy}
-                        onClick={() => handleManualAction('click', lnk.id)}
-                        title="Navigate through this link"
-                      >
-                        <ArrowRight size={11} /> Open
-                      </button>
-                    </div>
-                  ))
+                    )
+                  })
                 )}
               </div>
             )}
@@ -876,30 +926,36 @@ function AgentWorkspace({ task, onStop, onApprovalDecision, onNewTask, onViewRec
                     No input fields detected on current view.
                   </div>
                 ) : (
-                  inputsList.map((inp, idx) => (
-                    <div key={idx} className="dom-item-row">
-                      <div className="dom-item-info">
-                        <span className="dom-item-id">{inp.id}</span>
-                        <span className="dom-item-text">{inp.placeholder || inp.name || inp.type || 'Input'}</span>
+                  inputsList.map((inp, idx) => {
+                    const label = typeof inp === 'string' ? inp : (inp.placeholder || inp.name || inp.type || 'Input')
+                    const target = typeof inp === 'string' ? inp : (inp.id || inp.placeholder || inp.name)
+                    const stateKey = target || `inp_${idx + 1}`
+                    const badge = typeof inp === 'string' ? `inp_${idx + 1}` : (inp.id || `inp_${idx + 1}`)
+                    return (
+                      <div key={idx} className="dom-item-row">
+                        <div className="dom-item-info">
+                          <span className="dom-item-id">{badge}</span>
+                          <span className="dom-item-text">{label}</span>
+                        </div>
+                        <div className="dom-item-input-group">
+                          <input
+                            type="text"
+                            placeholder="Value..."
+                            value={fieldInputs[stateKey] || ''}
+                            onChange={e => setFieldInputs({ ...fieldInputs, [stateKey]: e.target.value })}
+                          />
+                          <button
+                            type="button"
+                            className="dom-item-act-btn"
+                            disabled={actionBusy}
+                            onClick={() => handleManualAction('fill', target, fieldInputs[stateKey] || '')}
+                          >
+                            Fill
+                          </button>
+                        </div>
                       </div>
-                      <div className="dom-item-input-group">
-                        <input
-                          type="text"
-                          placeholder="Value..."
-                          value={fieldInputs[inp.id] || ''}
-                          onChange={e => setFieldInputs({ ...fieldInputs, [inp.id]: e.target.value })}
-                        />
-                        <button
-                          type="button"
-                          className="dom-item-act-btn"
-                          disabled={actionBusy}
-                          onClick={() => handleManualAction('fill', inp.id, fieldInputs[inp.id] || '')}
-                        >
-                          Fill
-                        </button>
-                      </div>
-                    </div>
-                  ))
+                    )
+                  })
                 )}
               </div>
             )}
@@ -1015,35 +1071,79 @@ function AgentWorkspace({ task, onStop, onApprovalDecision, onNewTask, onViewRec
         <div className="ws-artifacts-section">
           <div className="ws-card-header">
             <Download size={16} />
-            <h3>Verification & Artifacts</h3>
+            <h3>Execution Report, Verification &amp; Artifacts</h3>
           </div>
           <div className="ws-artifacts-body">
-            {/* Outcome Verification Card (Issue 5) */}
-            <div className={`ws-verify-card ${task.verified ? 'verified' : task.result_status === 'not_done' ? 'failed' : 'pending'}`}>
+            {/* Final Outcome & Verification Evidence */}
+            <div className={`ws-verify-card ${task.verified ? 'verified' : (task.result_status === 'not_done' || task.status === 'failed' || task.status === 'stopped') ? 'failed' : 'pending'}`}>
               <div className="ws-verify-head">
                 {task.verified ? (
                   <CheckCircle2 size={18} className="sec-ok" />
-                ) : task.result_status === 'not_done' ? (
+                ) : (task.result_status === 'not_done' || task.status === 'failed' || task.status === 'stopped') ? (
                   <AlertOctagon size={18} className="sec-danger" />
                 ) : (
                   <Clock3 size={18} className="sec-warn" />
                 )}
                 <strong>
                   {task.verified
-                    ? 'Intent Verified Complete'
-                    : task.result_status === 'not_done'
-                    ? 'Verification Not Satisfied'
+                    ? 'Task Verified Complete'
+                    : task.status === 'stopped' || task.lifecycle_status === 'cancelled'
+                    ? 'Task Cancelled by User'
+                    : task.result_status === 'not_done' || task.status === 'failed'
+                    ? 'Verification Failed / Incomplete'
                     : 'Verification In Progress'}
                 </strong>
+                <span style={{ marginLeft: 'auto' }}>
+                  <StatusPill status={task.lifecycle_status || task.status} />
+                </span>
               </div>
               <p className="ws-verify-details">
-                {task.verification_details || task.result_summary || task.result || 'Agent is executing verification rules.'}
+                {task.verification_details || task.result_summary || task.result || 'JARVIS is observing and verifying browser state.'}
               </p>
+              {task.error && (
+                <p className="ws-verify-details" style={{ color: '#b91c1c', marginTop: '4px' }}>
+                  <strong>Error / Limitation:</strong> {task.error}
+                </p>
+              )}
+              {(task.subgoals || []).length > 0 && (
+                <div style={{ marginTop: '8px', fontSize: '12px', color: '#475569' }}>
+                  <strong>Subgoals Completed:</strong>{' '}
+                  {task.subgoals.filter(sg => sg.completed || sg.status === 'completed').length} / {task.subgoals.length}
+                </div>
+              )}
             </div>
+
+            {/* Extracted Information Summary */}
+            {(task.extracted_data || []).length > 0 && (
+              <div className="ws-downloads-box" style={{ marginBottom: '12px' }}>
+                <span className="ws-section-subtitle">EXTRACTED INFORMATION ({task.extracted_data.length})</span>
+                <div className="ws-files-list">
+                  {task.extracted_data.slice(-5).map((item, idx) => (
+                    <div key={idx} className="ws-file-item" style={{ alignItems: 'flex-start' }}>
+                      <FileText size={15} className="file-icon" />
+                      <div className="file-info" style={{ width: '100%' }}>
+                        <strong>{(item.type || 'extract').toUpperCase()}</strong>
+                        <small style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', display: 'block', marginTop: '2px' }}>
+                          {item.content
+                            ? String(item.content).slice(0, 320)
+                            : item.rows
+                            ? `${item.rows.length} row(s): ${JSON.stringify(item.rows.slice(0, 3))}`
+                            : item.items
+                            ? `${item.items.length} link(s): ${item.items.slice(0, 5).map(l => l.text || l.href).join(', ')}`
+                            : item.info
+                            ? `${item.info.title || ''} — ${String(item.info.text_excerpt || '').slice(0, 240)}`
+                            : JSON.stringify(item).slice(0, 240)}
+                        </small>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Downloaded Files List */}
             <div className="ws-downloads-box">
-              <span className="ws-section-subtitle">DOWNLOADED FILES & EVIDENCE</span>
+              <span className="ws-section-subtitle">DOWNLOADED FILES &amp; ARTIFACTS</span>
               {(task.downloaded_files || []).length === 0 ? (
                 <div className="ws-no-files">
                   <small>No downloaded files in this session yet.</small>
@@ -1051,14 +1151,14 @@ function AgentWorkspace({ task, onStop, onApprovalDecision, onNewTask, onViewRec
               ) : (
                 <div className="ws-files-list">
                   {task.downloaded_files.map((file, fIdx) => {
-                    const fileName = typeof file === 'string' ? file.split(/[\\/]/).pop() : file.name || file.path || `artifact_${fIdx + 1}`
+                    const fileName = typeof file === 'string' ? file.split(/[\\/]/).pop() : file.filename || file.name || file.path || `artifact_${fIdx + 1}`
                     const downloadUrl = `${API_BASE}/api/automation/${task.id}/download/${encodeURIComponent(fileName)}`
                     return (
                       <div key={fIdx} className="ws-file-item">
                         <FileText size={16} className="file-icon" />
                         <div className="file-info">
                           <strong>{fileName}</strong>
-                          {file.size_bytes && <small>{Math.round(file.size_bytes / 1024)} KB</small>}
+                          {file.size_bytes > 0 && <small>{Math.max(1, Math.round(file.size_bytes / 1024))} KB ({file.size_bytes} bytes)</small>}
                         </div>
                         <a
                           href={downloadUrl}
@@ -1164,7 +1264,7 @@ function App() {
     if (!activeTask?.id || !API_BASE) return
 
     const taskId = activeTask.id
-    const isFinished = ['completed', 'failed', 'stopped', 'not_done'].includes(activeTask.status)
+    const isFinished = ['completed', 'failed', 'stopped', 'not_done', 'cancelled', 'blocked', 'invalid'].includes(activeTask.status)
 
     // Fallback & continuous polling for robust status sync
     let timer = null
@@ -1178,15 +1278,19 @@ function App() {
             return {
               ...prev,
               status: data.status,
+              lifecycle_status: data.lifecycle_status || prev.lifecycle_status,
               step: data.step,
               current_url: data.current_url || prev.current_url,
               current_title: data.current_title || prev.current_title,
               current_action: data.current_action || prev.current_action,
               result_status: data.result_status,
               result_summary: data.result_summary,
+              error: data.error || prev.error,
               latest_dom: data.latest_dom || prev.latest_dom,
               pending_approval: data.pending_approval,
               downloaded_files: data.downloaded_files || prev.downloaded_files,
+              extracted_data: data.extracted_data || prev.extracted_data || [],
+              subgoals: data.subgoals || prev.subgoals || [],
               events: data.events?.length ? data.events : prev.events,
               verified: data.verified,
               verification_details: data.verification_details,
@@ -1196,8 +1300,8 @@ function App() {
           })
 
           // If finished, sync final record to past records
-          if (['completed', 'failed', 'stopped', 'not_done'].includes(data.status)) {
-            const finalStatus = data.status === 'completed' ? 'Completed' : data.status === 'stopped' ? 'Stopped' : 'Failed'
+          if (['completed', 'failed', 'stopped', 'not_done', 'cancelled', 'blocked', 'invalid'].includes(data.status)) {
+            const finalStatus = data.status === 'completed' ? 'Completed' : (data.status === 'stopped' || data.lifecycle_status === 'cancelled') ? 'Cancelled' : data.lifecycle_status === 'blocked' ? 'Blocked' : 'Failed'
             persistRecords(current => current.map(item =>
               item.id === taskId
                 ? { ...item, status: finalStatus, result: data.result_summary || data.status, verified: data.verified }
@@ -1313,7 +1417,7 @@ function App() {
   }
 
   const logout = () => {
-    addLog('Signed out', { detail: 'The user ended the current CampusPilot session.' })
+    addLog('Signed out', { detail: 'The user ended the current JARVIS session.' })
     setUser(null)
     setActiveTask(null)
     setCredentials({ username: '', password: '', noLogin: false })
@@ -1325,7 +1429,7 @@ function App() {
     setNotice('')
     const safety = checkWebsiteSafety(url)
     if (!safety.safe) { setError(safety.reason); return { ok: false, safety } }
-    if (prompt.trim().length < 5) { setError('Describe what you want CampusPilot to do in at least 5 characters.'); return { ok: false } }
+    if (prompt.trim().length < 5) { setError('Describe what you want JARVIS to do in at least 5 characters.'); return { ok: false } }
     return { ok: true, safety }
   }
 
@@ -1420,15 +1524,19 @@ function App() {
         url: normalizedTargetUrl,
         prompt: naturalInstruction,
         status: data.status || 'started',
+        lifecycle_status: data.lifecycle_status || (data.status === 'needs_approval' ? 'waiting_for_approval' : 'pending'),
         step: 1,
         current_url: normalizedTargetUrl,
         current_title: 'Connecting to Chromium browser...',
         current_action: 'Initializing Playwright session...',
         result_status: null,
         result_summary: null,
+        error: null,
         latest_dom: { interactive: { links: [], buttons: [], inputs: [] }, tables_count: 0 },
         pending_approval: data.pending_approval || (data.status === 'needs_approval' && data.reason ? { action: data.reason, reason: data.reason } : null),
         downloaded_files: [],
+        extracted_data: [],
+        subgoals: [],
         events: [
           {
             timestamp: isoNow(),
@@ -1480,6 +1588,7 @@ function App() {
       const response = await axios.post(`${API_BASE}/api/automation/${taskId}/approval`, {
         approved: decision,
         reason: decision ? 'Approved via live agent workspace' : 'Rejected via live agent workspace',
+        approval_request_id: activeTask.pending_approval?.approval_request_id || undefined,
       })
 
       const data = response.data || {}
@@ -1558,8 +1667,8 @@ function App() {
         <div className="brand-row">
           <div className="brand-mark"><Link2 size={18} /></div>
           <div className="brand-copy">
-            <strong>CampusPilot</strong>
-            <span>Autonomous Web Agent</span>
+            <strong>JARVIS</strong>
+            <span>Autonomous AI Browser Agent</span>
           </div>
           <button className="icon-button mobile-close" onClick={() => setMobileMenu(false)} aria-label="Close menu">
             <X size={18} />
@@ -1637,7 +1746,7 @@ function App() {
               <Menu size={19} />
             </button>
             <div className="crumb">
-              CampusPilot <ChevronRight size={14} />{' '}
+              JARVIS <ChevronRight size={14} />{' '}
               <strong>
                 {view === 'console'
                   ? 'Task console'
@@ -1671,8 +1780,8 @@ function App() {
               <section className="page-heading">
                 <div>
                   <div className="eyebrow"><span /> AUTONOMOUS BROWSER ASSISTANT</div>
-                  <h1>What would you like me to do?</h1>
-                  <p>Enter any website and natural-language instruction. CampusPilot executes it in visible Playwright Chromium with real-time visual feedback.</p>
+                  <h1>What would you like JARVIS to do?</h1>
+                  <p>Enter any website and natural-language instruction. JARVIS executes it in visible Playwright Chromium with real-time visual feedback.</p>
                 </div>
                 <div className="trust-chip"><ShieldCheck size={16} /> Human In The Loop</div>
               </section>
@@ -1689,21 +1798,21 @@ function App() {
                   </div>
                   <form onSubmit={e => { e.preventDefault(); if (!busy) startAgentTask(true) }}>
                     <div className="panel-body">
-                      <Field label="Website link" hint="Use the official website address (HTTP and HTTPS supported).">
+                      <Field label="Website link" hint="Enter any public or authenticated website URL (HTTP and HTTPS supported).">
                         <div className="input-with-icon">
                           <Link2 size={17} />
                           <input
                             type="url"
                             value={url}
                             onChange={event => { setUrl(event.target.value); setError('') }}
-                            placeholder="http://172.16.37.58:8000/... or https://..."
+                            placeholder="https://en.wikipedia.org, https://github.com, or any website URL..."
                             required
                           />
                         </div>
                       </Field>
 
                       <div className="prompt-topline">
-                        <span className="field-label">What should CampusPilot do?</span>
+                        <span className="field-label">What should the agent do?</span>
                         <span className="optional-label">NATURAL LANGUAGE</span>
                       </div>
                       <div className="prompt-box">
@@ -1712,7 +1821,7 @@ function App() {
                           onChange={event => setPrompt(event.target.value)}
                           maxLength={1600}
                           rows={5}
-                          placeholder="Example: Download the hall ticket for semester exams."
+                          placeholder="Example: Search for Playwright documentation and summarize the key features."
                           required
                         />
                         <div className="prompt-bottom">
@@ -1999,8 +2108,8 @@ function App() {
           )}
 
           <footer className="app-footer">
-            <span>© 2026 CampusPilot</span>
-            <span><span className="footer-status" /> Live Playwright Chromium Agent</span>
+            <span>© 2026 JARVIS</span>
+            <span><span className="footer-status" /> Your Autonomous AI Browser Assistant</span>
             <span>Credentials strictly separated from URL & records</span>
           </footer>
         </div>

@@ -29,22 +29,22 @@ logger = logging.getLogger(__name__)
 
 # System prompt for initial task understanding and planning
 _PLANNER_SYSTEM_PROMPT = """
-You are a task planner for a Safe Web Interactive Agent that assists university students on their college portal.
-Analyze the student's natural-language request and return a structured JSON task plan.
+You are a task planner for a Safe Web Interactive Agent that assists users across any website (search engines, documentation, e-commerce, encyclopedias, SaaS tools, forms, and university portals).
+Analyze the user's natural-language request and return a structured JSON task plan.
 
 STRICT RULES:
 1. Output ONLY valid JSON matching the schema below. No markdown fences, no explanatory prose.
 2. Never invent missing information or assume credentials.
-3. Never output instructions to bypass security, disable checks, or visit external websites.
+3. Never output instructions to bypass security or disable checks.
 4. Keep actions strictly within the permitted set:
-   navigate, inspect_page, extract_text, click, fill_form, submit_form, download, wait, verify, log, confirm_request, report
+   navigate, inspect_page, extract_text, click, fill_form, submit_form, select_option, scroll, press_key, go_back, hover, download, wait, verify, log, confirm_request, report
 5. NEVER request, output, or store passwords, OTPs, or private tokens.
 
 Output JSON Schema:
 {
-  "intent": "<string: register_elective | download_hall_ticket | check_attendance | check_fees | submit_leave | check_timetable | general_query>",
+  "intent": "<string: search_website | extract_information | summarize_page | compare_items | fill_form | download_file | purchase_or_book | navigate_and_browse | register_elective | download_hall_ticket | check_attendance | check_fees | submit_leave | check_timetable | general_query>",
   "goal": "<string: concise high-level goal>",
-  "constraints": ["<string: extracted constraints such as open_elective, no_timetable_conflict, sem_4>"],
+  "constraints": ["<string: extracted constraints, filters, search terms, or preferences>"],
   "steps": ["<string: ordered logical milestone names>"],
   "actions": ["<string: sequence of allowed action keywords from the permitted set>"],
   "needs_clarification": false,
@@ -54,28 +54,33 @@ Output JSON Schema:
 
 # System prompt for dynamic next-action reasoning in the agent loop
 _REASONER_SYSTEM_PROMPT = """
-You are the reasoning engine of a Safe Web Interactive Agent navigating a college portal or web service.
-Based on the student's goal, the current page observation (including observed elements with temporary IDs like elem_1), subgoals status, and past actions, determine the single next safe action.
+You are the reasoning engine of JARVIS, an autonomous Safe Web Interactive Agent navigating any website (e-commerce, search, Wikipedia, GitHub, docs, forms, SaaS apps, or university portals).
+Based on the user's goal, the current DOM observation (including element IDs like elem_1, parent/container context for duplicate labels, modals, forms, and tables), subgoals status, and past actions, determine the single next safe action.
 
 STRICT RULES:
 1. Output ONLY valid JSON matching the schema below.
 2. The action_type MUST be one of:
-   navigate, inspect_page, extract_text, click, fill_form, submit_form, download, wait, verify, report
-3. target_element can be a temporary element ID (e.g. "elem_1") or semantic label/text of the element.
-4. NEVER produce code, scripts, or instructions to leak credentials or bypass confirmation.
-5. If the action is irreversible (e.g. pay_fee, register_elective, delete, submit), set is_irreversible: true.
-6. If all required subgoals and the goal have been fully accomplished and verified, set is_task_complete: true and action_type: "report".
-7. CRITICAL PAYMENT RULE: If page text contains payment confirmation, a receipt number, transaction ID, or 'Payment successful' (or if fee payment subgoals are marked [COMPLETED]), the payment is ALREADY DONE. Do NOT click Pay again. Do NOT look for more fees to pay. Set is_task_complete: true and action_type: "report".
-8. If there are multiple subgoals (e.g. pay fee then download), complete them in strict sequence.
+   navigate, go_back, refresh, inspect_page, extract_text, extract_table, extract_links, extract_page_information, click, fill, fill_field, fill_form, submit_form, select_option, scroll, press_key, hover, wait_for_element, wait_for_navigation, screenshot, download, wait, verify, report
+3. target_element can be a temporary element ID (e.g. "elem_1"), semantic label/text (or container-scoped label like "Plan Beta Select"), or direction ("down"/"up") for scroll, or key name ("Enter"/"Escape") for press_key.
+4. For search boxes or forms: use fill_field/fill_form with target_element and target_value, select_option for <select> dropdowns, then click the search/submit button or press_key with target_value="Enter".
+5. NEVER call scroll before inspect_page or extract_text has been run at least once. If Text is empty or no elements are observed yet, always choose inspect_page or extract_text first. Only use scroll (target_value="down") after inspect_page/extract_text has confirmed the content is not visible in the current viewport.
+6. The "Text:" section in the observation ALREADY contains the extracted visible text of the current page. NEVER call extract_text or inspect_page more than once on the exact same page without navigating, clicking, or scrolling first.
+7. NEVER produce code, scripts, or instructions to leak credentials or bypass confirmation.
+8. If the action is irreversible (e.g. payment, checkout, booking, purchase, register_elective, delete, drop, final form submit), set is_irreversible: true.
+9. CRITICAL PAYMENT RULE: If page text contains payment confirmation, a receipt number, transaction ID, or 'Payment successful' (or if fee payment subgoals are marked [COMPLETED]), the payment is ALREADY DONE. Do NOT click Pay again. Do NOT look for more fees to pay. Set is_task_complete: true and action_type: "report".
+10. When all required subgoals OR the user's goal have been accomplished and the answer is visible in Text/Tables/URL, immediately set is_task_complete: true, action_type: "report", and write the complete factual answer/findings/summary in "reasoning".
+11. Never retry destructive actions blindly. If a click fails on a stale or missing element, re-inspect or use wait_for_element/scroll.
 
 Output JSON Schema:
 {
   "action_type": "<action_keyword>",
-  "target_element": "<element_id such as elem_1, or semantic label/text, or null>",
-  "target_value": "<value to input if filling form, or null>",
-  "reasoning": "<concise explanation of why this action advances the goal>",
+  "target_element": "<element_id such as elem_1, semantic label, or null>",
+  "target_value": "<value to input/select/key/scroll direction, or null>",
+  "expected_result": "<what should change on the page after this action>",
+  "reasoning": "<concise explanation of why this action advances the goal, OR complete factual answer when action_type='report'>",
   "is_irreversible": false,
   "is_task_complete": false,
+  "subgoal_id": "<id of subgoal this action advances/completes, or null>",
   "subgoal_id_completed": "<id of subgoal completed by this action, if any, or null>"
 }
 """.strip()
@@ -111,7 +116,7 @@ class LLMService:
         # Determine active model
         if self.provider == "groq" or (self.api_key and self.api_key.startswith("gsk_")):
             self.provider = "groq"
-            self.model = model or os.getenv("GROQ_MODEL") or getattr(settings, "GROQ_MODEL", "openai/gpt-oss-20b")
+            self.model = model or os.getenv("GROQ_MODEL") or getattr(settings, "GROQ_MODEL", "openai/gpt-oss-120b")
             effective_base = (
                 base_url
                 or os.getenv("GROQ_BASE_URL")
@@ -211,49 +216,86 @@ class LLMService:
         if not self._is_live_key(self.api_key):
             return self._deterministic_next_action(clean_goal, current_page_info, previous_actions)
 
-        # Build subgoals status context
+        # Build subgoals status context with IDs
         subgoals_summary = ""
         if subgoals:
             sg_lines = []
             for sg in subgoals:
+                sid = sg.get("id") if isinstance(sg, dict) else getattr(sg, "id", "")
                 desc = sg.get("description") if isinstance(sg, dict) else getattr(sg, "description", "")
                 completed = sg.get("completed") if isinstance(sg, dict) else getattr(sg, "completed", False)
                 ev = sg.get("verification_evidence") if isinstance(sg, dict) else getattr(sg, "verification_evidence", "")
                 status_str = f"[COMPLETED: {ev}]" if completed else "[PENDING]"
-                sg_lines.append(f"- {desc}: {status_str}")
+                sg_lines.append(f"- {sid} ({desc}): {status_str}")
             subgoals_summary = "Subgoals Status:\n" + "\n".join(sg_lines) + "\n"
 
-        # Build structured previous actions context (Requirement 21)
+        # Build structured previous actions context (filter internal bookkeeping so full steps stay visible)
+        action_rows = [
+            a for a in previous_actions
+            if not str(a.get("action", "")).startswith(("reasoning_step", "action_decided", "verify_action_"))
+        ]
         history_lines = []
-        for a in previous_actions[-6:]:
+        for a in action_rows[-8:]:
             step_num = a.get("step", "?")
             act = a.get("action", "")
             tgt = a.get("target") or a.get("url") or ""
+            val = a.get("value")
+            val_part = f", value: {val}" if val not in (None, "") and act not in {"browser_login"} else ""
             res = a.get("result") or a.get("reason") or "done"
-            history_lines.append(f"- Step {step_num}: {act} (target: {tgt}) -> {res}")
+            history_lines.append(f"- Step {step_num}: {act} (target: {tgt}{val_part}) -> {res}")
         history_summary = "\n".join(history_lines) if history_lines else "None (first action)"
 
+        # Prioritize modal dialogs, forms/inputs/buttons, then primary links; keep compact for TPM limits
         elements_list = current_page_info.get("elements", [])
-        elem_lines = [
-            f"{e.get('id')}: <{e.get('tag', 'el')}> text='{e.get('text', '')}' role={e.get('role', '')} name='{e.get('name', '')}'"
-            for e in elements_list[:40]
-            if e.get("text") or e.get("placeholder") or e.get("name") or e.get("aria_label")
-        ]
+        prioritized = sorted(
+            elements_list,
+            key=lambda e: (
+                0 if e.get("in_modal") else 1,
+                0 if e.get("tag") in {"input", "textarea", "select", "button"} else 1,
+            ),
+        )
+        elem_lines = []
+        for e in prioritized[:50]:
+            label = e.get("text") or e.get("label") or e.get("placeholder") or e.get("aria_label") or e.get("name") or ""
+            if not (label or e.get("href")):
+                continue
+            extra = ""
+            if e.get("parent_context"):
+                extra += f" ctx='{e['parent_context'][:35]}'"
+            if e.get("in_modal"):
+                extra += " [MODAL]"
+            if e.get("disabled"):
+                extra += " [DISABLED]"
+            if e.get("href") and e.get("tag") == "a":
+                extra += f" href='{e['href'][:55]}'"
+            if e.get("options"):
+                extra += f" options={e['options'][:6]}"
+            if e.get("selected_value"):
+                extra += f" selected='{e['selected_value'][:25]}'"
+            if e.get("placeholder") and e.get("placeholder") != label:
+                extra += f" ph='{e['placeholder'][:30]}'"
+            elem_lines.append(
+                f"{e.get('id')}:<{e.get('tag', 'el')}> '{label[:55]}'{extra}"
+            )
         elem_str = "\n".join(elem_lines) if elem_lines else "None discovered"
-        tables_json = json.dumps(current_page_info.get("tables", []))[:1200]
+        tables_json = json.dumps(current_page_info.get("tables", []))[:900]
+        modals_list = current_page_info.get("modals", [])
+        modals_str = f"Active Modals/Dialogs: {json.dumps(modals_list)[:400]}\n" if modals_list else ""
+
+        text_excerpt = (current_page_info.get("text_snippet", "") or "").strip()[:1200]
+        if not text_excerpt:
+            text_excerpt = "(not yet extracted — call inspect_page or extract_text first; do not scroll yet)"
 
         prompt = (
             f"Goal: {clean_goal}\n"
-            f"Original Request: {clean_request}\n"
-            f"Current Page URL: {current_page_info.get('url', '')}\n"
-            f"Page Title: {current_page_info.get('title', '')}\n"
+            f"Request: {clean_request}\n"
+            f"URL: {current_page_info.get('url', '')} | Title: {current_page_info.get('title', '')}\n"
             f"{subgoals_summary}"
-            f"Discovered Elements with IDs (use target_element with element ID or text):\n{elem_str}\n"
-            f"Tables on Page (rows & columns):\n{tables_json}\n"
-            f"Interactive Summary: {json.dumps(current_page_info.get('interactive', {}))[:800]}\n"
-            f"Page Text Excerpt: {current_page_info.get('text_snippet', '')[:800]}\n"
-            f"Recent Actions Executed:\n{history_summary}\n"
-            f"Total Steps Taken: {len(previous_actions)}\n"
+            f"{modals_str}"
+            f"Elements:\n{elem_str}\n"
+            f"Tables: {tables_json}\n"
+            f"Text: {text_excerpt}\n"
+            f"Recent:\n{history_summary}\n"
         )
 
         payload = {
@@ -285,6 +327,9 @@ class LLMService:
         delay = 1.0
         provider_name = self.provider.title()
 
+        fallback_chain = list(getattr(settings, "GROQ_FALLBACK_MODELS", ["openai/gpt-oss-20b", "llama-3.3-70b-versatile", "llama-3.1-8b-instant"]))
+        tried_models = {payload.get("model")}
+
         for attempt in range(retries + 1):
             try:
                 async with httpx.AsyncClient(timeout=30.0) as client:
@@ -293,10 +338,21 @@ class LLMService:
                 if resp.status_code == 200:
                     return resp.json()
 
-                if resp.status_code == 429 and ("Limit" in resp.text or "TPD" in resp.text):
-                    if payload.get("model") != "openai/gpt-oss-20b":
-                        logger.warning("Daily token limit reached for %s; switching to backup model openai/gpt-oss-20b", payload.get("model"))
-                        payload["model"] = "openai/gpt-oss-20b"
+                if resp.status_code == 429 and ("Limit" in resp.text or "TPD" in resp.text or "TPM" in resp.text):
+                    next_model = next((m for m in fallback_chain if m not in tried_models), None)
+                    if next_model:
+                        logger.warning("Rate limit reached for %s; switching to fallback model %s", payload.get("model"), next_model)
+                        payload["model"] = next_model
+                        tried_models.add(next_model)
+                        await asyncio.sleep(0.5)
+                        continue
+
+                if resp.status_code in {400, 404} and "model" in resp.text.lower() and attempt < retries:
+                    next_model = next((m for m in fallback_chain if m not in tried_models), None)
+                    if next_model:
+                        logger.warning("Model error on %s (%d); switching to fallback model %s", payload.get("model"), resp.status_code, next_model)
+                        payload["model"] = next_model
+                        tried_models.add(next_model)
                         continue
 
                 if resp.status_code in {429, 500, 502, 503, 504} and attempt < retries:
@@ -416,20 +472,25 @@ class LLMService:
         )
 
     def _validate_and_build_decision(self, data: dict[str, Any], goal: str) -> StepActionDecision:
-        action_type = str(data.get("action_type", "inspect_page")).lower()
+        raw_act = data.get("action_type") or data.get("action") or "inspect_page"
+        action_type = str(raw_act).lower()
         if action_type not in ALLOWED_ACTION_TYPES:
             action_type = "inspect_page"
 
         is_irrev = bool(data.get("is_irreversible", False)) or action_type in IRREVERSIBLE_ACTIONS
+        subgoal_done = data.get("subgoal_id_completed")
+        subgoal_id = data.get("subgoal_id") or subgoal_done
 
         return StepActionDecision(
             action_type=action_type,
-            target_element=data.get("target_element"),
-            target_value=data.get("target_value"),
+            target_element=data.get("target_element") if "target_element" in data else data.get("target"),
+            target_value=data.get("target_value") if "target_value" in data else data.get("value"),
             reasoning=str(data.get("reasoning", f"Executing {action_type} for goal: {goal}")),
+            subgoal_id=subgoal_id,
+            expected_result=data.get("expected_result"),
             is_irreversible=is_irrev,
             is_task_complete=bool(data.get("is_task_complete", False)),
-            subgoal_id_completed=data.get("subgoal_id_completed"),
+            subgoal_id_completed=subgoal_done,
         )
 
     # ── Deterministic NLU Fallback ────────────────────────────────────────────
@@ -558,22 +619,32 @@ class LLMService:
             )
 
         # 7. General Document Download
-        if re.search(r"\b(download|invoice|pdf|receipt|syllabus)\b", lower):
+        if re.search(r"\b(download|pdf|receipt|syllabus)\b", lower) or (re.search(r"\binvoice\b", lower) and "download" in lower):
             return TaskPlan(
-                intent="download_document",
-                goal=f"Download document requested by student: {request[:60]}",
-                constraints=["pdf_format"],
+                intent="download_file",
+                goal=f"Download requested file: {request[:60]}",
+                constraints=["file_download"],
                 steps=["locate_document_section", "trigger_download", "verify_downloaded_file"],
                 actions=["navigate", "inspect_page", "click", "download", "verify", "report"],
             )
 
-        # General Query
+        # 8. General Web Search / Research / Comparison / Extraction
+        if re.search(r"\b(search|look\s*up|find|compare|summari[sz]e|explain|read|extract)\b", lower):
+            return TaskPlan(
+                intent="search_website" if "search" in lower or "look up" in lower else "extract_information",
+                goal=request[:100],
+                constraints=[],
+                steps=["navigate_to_website", "locate_or_search_information", "extract_and_report"],
+                actions=["navigate", "inspect_page", "fill_form", "press_key", "click", "scroll", "extract_text", "verify", "report"],
+            )
+
+        # General Query (any website)
         return TaskPlan(
             intent="general_query",
-            goal=f"Process student inquiry: {request[:80]}",
+            goal=request[:100],
             constraints=[],
-            steps=["navigate_to_relevant_section", "extract_requested_info", "verify_and_report"],
-            actions=["navigate", "inspect_page", "extract_text", "verify", "report"],
+            steps=["navigate_to_website", "perform_requested_task", "verify_and_report"],
+            actions=["navigate", "inspect_page", "click", "fill_form", "scroll", "extract_text", "verify", "report"],
         )
 
     def _deterministic_next_action(
@@ -697,6 +768,21 @@ class LLMService:
                 target_element=target,
                 reasoning="Complete fee payment",
                 is_irreversible=True,
+            )
+
+        # After fill_form succeeds, submit via Search/Submit button or Enter
+        if executed_dispatches and executed_dispatches[-1] == "fill_form":
+            submit_btn = _find_elem(["search", "submit", "go", "find", "login", "sign in"])
+            if submit_btn:
+                return StepActionDecision(
+                    action_type="click",
+                    target_element=submit_btn,
+                    reasoning=f"Submit filled form via '{submit_btn}'.",
+                )
+            return StepActionDecision(
+                action_type="press_key",
+                target_value="Enter",
+                reasoning="Press Enter to submit filled input.",
             )
 
         # Default: extract text and verify

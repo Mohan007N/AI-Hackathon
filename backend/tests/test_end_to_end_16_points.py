@@ -1,5 +1,5 @@
 """
-End-to-End 16-Point Engineering Test Suite for CampusPilot Autonomous Web Agent.
+End-to-End 16-Point Engineering Test Suite for JARVIS Autonomous Web Agent.
 
 Validates Section H requirements:
 1. Login.

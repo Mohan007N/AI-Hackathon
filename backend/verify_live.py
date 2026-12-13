@@ -5,7 +5,7 @@ Tests:
   2. Playwright Browser Launch, Navigation, DOM inspection, semantic locators & Screenshot
   3. Webpage indirect prompt injection detection
   4. Irreversible action confirmation gate (confirm.py integration)
-  5. CampusPilot Frontend Bridge (POST /api/automation/execute)
+  5. JARVIS Frontend Bridge (POST /api/automation/execute)
 """
 
 from __future__ import annotations
@@ -148,7 +148,7 @@ if is_reg_irrev and is_pay_irrev and not is_nav_irrev:
 else:
     results["approval_gate"] = "FAIL"
 
-# ── 5. CampusPilot Frontend Bridge (POST /api/automation/execute) ─────────────
+# ── 5. JARVIS Frontend Bridge (POST /api/automation/execute) ─────────────────
 print("\n[5/5] Testing Frontend Dashboard Bridge (POST /api/automation/execute)...")
 client = TestClient(app)
 

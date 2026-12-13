@@ -1,5 +1,5 @@
 """
-SQLite Task and Approval Persistence for CampusPilot TaskManager.
+SQLite Task and Approval Persistence for JARVIS TaskManager.
 Ensures task state, execution history, and approval records persist across server restarts.
 """
 
@@ -178,6 +178,41 @@ class TaskPersistence:
                 conn.commit()
             except Exception as exc:
                 logger.error("Failed to save approval request: %s", exc)
+            finally:
+                conn.close()
+
+    def get_approval_request(self, approval_request_id: str) -> Optional[dict[str, Any]]:
+        """Retrieve persisted approval request by ID to detect replay or stale resolution."""
+        if not approval_request_id:
+            return None
+        with _DB_LOCK:
+            conn = self._get_connection()
+            try:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT approval_request_id, run_id, action, description, status, approved, created_at, resolved_at "
+                    "FROM task_approvals WHERE approval_request_id = ?",
+                    (approval_request_id,),
+                )
+                row = cursor.fetchone()
+                return dict(row) if row else None
+            except Exception as exc:
+                logger.debug("Failed to fetch approval request %s: %s", approval_request_id, exc)
+                return None
+            finally:
+                conn.close()
+
+    def delete_approval_request(self, approval_request_id: str) -> None:
+        """Delete an approval entry when re-initializing an explicit test fixture run."""
+        if not approval_request_id:
+            return
+        with _DB_LOCK:
+            conn = self._get_connection()
+            try:
+                conn.cursor().execute("DELETE FROM task_approvals WHERE approval_request_id = ?", (approval_request_id,))
+                conn.commit()
+            except Exception:
+                pass
             finally:
                 conn.close()
 

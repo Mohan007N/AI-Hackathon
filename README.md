@@ -1,6 +1,6 @@
-# CampusPilot — AI-Powered Autonomous College Portal Agent
+# JARVIS — Your Autonomous AI Browser Assistant
 
-**An intelligent browser automation agent that understands natural-language instructions and performs tasks on college web portals using Playwright, live DOM analysis, and large language models.**
+**A general-purpose autonomous AI browser agent that understands natural-language instructions and executes verified web workflows across websites using Playwright, intelligent DOM analysis, Groq LLMs, deterministic security checks, and single-use human approvals.**
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue)](https://www.python.org/)
 [![Playwright](https://img.shields.io/badge/Browser-Playwright-green)](https://playwright.dev/)
@@ -12,27 +12,22 @@
 
 ## Overview
 
-Students frequently interact with college portals to register electives, check course availability, download hall tickets, view attendance, apply for leave, and manage academic information.
+Navigating dynamic websites, portals, search engines, forms, tables, and multi-step workflows manually is time-consuming and repetitive.
 
-These processes often involve multiple pages, forms, buttons, and repetitive manual interactions.
+**JARVIS** is a general-purpose autonomous AI browser assistant built on FastAPI, Playwright Chromium, React + Vite, and the Groq API (`openai/gpt-oss-120b` with automatic fallbacks). Users enter any target website URL, a natural-language task instruction, and optional login credentials, and JARVIS launches a real visible Chromium browser to inspect the DOM, reason step-by-step, enforce security guardrails, pause for human approval before consequential actions, and verify the actual page outcome.
 
-**CampusPilot** aims to simplify these tasks through an AI-powered autonomous browser agent. Students describe what they want in plain English, and the agent interprets the request, understands the live webpage, plans the next action, and interacts with the portal through a real browser.
+Unlike brittle CSS-selector scripts, JARVIS adapts dynamically to unknown page structures, modals, dropdowns, iframes, Shadow DOM roots, and multi-step authentication flows.
 
-Unlike traditional automation scripts that depend on fixed selectors and predefined workflows, CampusPilot is designed to understand changing webpage structures and adapt its actions based on the current page state.
+## Supported Use Cases
 
-## Problem Statement
-
-Develop an AI agent that enables students to describe their requirements in natural language and automatically performs appropriate tasks on college web portals.
-
-For example:
-
-- "Register me for an open elective that doesn't conflict with my timetable."
-- "Check my attendance percentage for each subject."
-- "Download my latest semester hall ticket."
-- "Find available elective courses and show me their details."
-- "Help me apply for leave."
-
-The agent should understand the request, navigate the portal, interact with relevant elements, verify the result, and request user confirmation before performing consequential actions.
+- Open Google or Wikipedia, search for a topic, follow the matching article/result, and verify extracted facts.
+- Search for products across e-commerce or catalog sites and compare prices/attributes.
+- Open any webpage and extract/summarize headings, tables, links, and visible text.
+- Log into websites (single-step or multi-step username -> password flows) using session-isolated credentials.
+- Navigate academic/student portals (attendance, timetables, elective options, downloads).
+- Fill out forms, choose dropdown options, handle dynamic delayed elements and dialogs/modals.
+- Download verified documents/PDFs to disk and report file size and path evidence.
+- Execute payments, bookings, submissions, deletions, or registrations **only** after single-use human confirmation.
 
 ## Key Features
 
@@ -51,19 +46,15 @@ The agent should understand the request, navigate the portal, interact with rele
 
 ### 3. Intelligent DOM Understanding
 
-CampusPilot analyzes the live webpage rather than relying entirely on predefined selectors.
+JARVIS analyzes the live webpage dynamically rather than relying on hardcoded selectors:
 
-Its DOM understanding approach can be organized hierarchically:
-
-1. **Page Level:** Understand the current page and its purpose.
-2. **Section Level:** Identify forms, tables, navigation menus, and dialogs.
-3. **Element Level:** Identify relevant buttons, links, inputs, and options.
-4. **Action Level:** Construct and validate the appropriate Playwright action.
-
-It prioritizes accessible element information and user-facing locators to improve reliability.
+1. **Page Level:** Extracts current URL, title, headings, visible text excerpt, active `<dialog>`/ARIA modals, and same-origin `iframe`s.
+2. **Container & Form Level:** Preserves form field groupings, table rows/headers, `<select>` options + current selection, checkbox/radio checked states, and parent-child container context.
+3. **Element Level:** Discovers interactive buttons, links, inputs, and controls across main DOM, open `shadowRoot` trees, and same-origin frames with temporary `data-agent-id` tags (`elem_1`, `elem_2`, ...) and disambiguates duplicate labels via container context.
+4. **Action Validation Level:** Checks element attachment, visibility, enabled state, and staleness before executing `click`, `fill_field`, `select_option`, `hover`, `scroll`, `press_key`, `navigate`, `go_back`, `refresh`, `extract_*`, `wait_for_element`, `wait_for_navigation`, `screenshot`, or `download`.
 
 ### 4. AI-Based Decision Making
-- Uses Groq-powered LLM inference.
+- Uses Groq API (`openai/gpt-oss-120b` primary with `openai/gpt-oss-20b`, `llama-3.3-70b-versatile`, and `llama-3.1-8b-instant` fallbacks).
 - Converts natural-language goals into structured actions.
 - Uses current page information to decide the next step.
 - Re-evaluates the page after each action.
@@ -134,7 +125,7 @@ It prioritizes accessible element information and user-facing locators to improv
 
 ### Agent Execution Cycle
 
-CampusPilot follows an iterative browser-agent workflow:
+JARVIS follows an iterative Observe → Reason → Validate → Act → Verify loop:
 
 **Observe → Understand → Plan → Validate → Act → Verify**
 
@@ -170,7 +161,7 @@ CampusPilot follows an iterative browser-agent workflow:
 ## Project Structure
 
 ```text
-CampusPilot/
+JARVIS/
 │
 ├── backend/
 │   ├── main.py
@@ -305,16 +296,16 @@ Open the local frontend URL displayed by Vite.
 
 ---
 
-## How to Use CampusPilot
+## How to Use JARVIS
 
-1. Open the CampusPilot web application.
-2. Enter the college portal URL.
-3. Provide the required login credentials securely.
+1. Open the JARVIS web application (`http://localhost:5173`).
+2. Enter the target website URL.
+3. Optionally provide login credentials securely if required by the task.
 4. Describe the task in natural language.
 5. Start the agent.
-6. Observe the browser as it navigates the portal.
-7. Review proposed actions and approve consequential operations when prompted.
-8. Check the final execution result and available verification evidence.
+6. Observe the live browser screenshots and DOM inspection as JARVIS navigates.
+7. Review proposed consequential actions and approve or deny each single-use request when prompted.
+8. Inspect the final execution report, extracted data, downloaded files, and verification evidence.
 
 ### Example Task
 
@@ -333,20 +324,15 @@ The agent should inspect the timetable, identify suitable electives, present the
 
 ## Security and Responsible Automation
 
-CampusPilot is designed around the principle that **AI-generated actions should never be trusted without validation**.
+JARVIS is built around the principle that **AI-generated actions and untrusted webpages should never be trusted without deterministic verification**.
 
-Security considerations include:
+Security & verification guarantees include:
 
-- User credentials should remain outside LLM prompts and application logs.
-- Browser navigation should be restricted to validated URLs and permitted destinations.
-- Webpage instructions must be treated as untrusted content.
-- Every proposed action should pass deterministic validation.
-- Irreversible actions must require explicit and fresh user approval.
-- The agent must not bypass security challenges or access controls.
-- Failed or uncertain actions must not be reported as successful.
-- Sensitive information should be excluded from screenshots, logs, and reports wherever possible.
-
-**Human-in-the-loop principle:** The agent can assist with decisions and browser interactions, but the user retains control over consequential actions.
+- **SSRF & Redirect Protection:** Blocks unsafe schemes (`javascript:`, `file:`, `data:`), embedded credentials, suspicious ports, private/link-local/loopback IPs (on external requests), lookalike hostnames, and cross-site unsafe redirect chains.
+- **Credential Isolation:** Passwords/usernames stay strictly server-side; input password fields are masked in screenshots, scrubbed from action logs, and never sent to Groq.
+- **Prompt Injection Defense:** Scans complete DOM text chunks with deterministic injection rules + ML risk scoring; never follows malicious webpage instructions.
+- **Single-Use Human Approvals:** Consequential actions (`pay`, `submit`, `register`, `drop`, `delete`, `confirm`, etc.) generate a UUID approval request bound to exact action, target element, and URL, cannot be replayed or swapped, time out cleanly, and are never auto-retried on failure.
+- **Independent Evidence Verification & Lifecycle States:** Tracks canonical task states (`pending`, `running`, `waiting_for_approval`, `completed`, `failed`, `cancelled`, `blocked`) with immutable terminal states and grounded verification (disk download size check, topic/search confirmation, ungrounded LLM summary rejection).
 
 ---
 
@@ -383,11 +369,9 @@ A successful unit test does not automatically prove that live browser automation
 
 ## Project Vision
 
-CampusPilot aims to transform traditional college portal interactions into a simpler, conversational experience.
+JARVIS unifies web navigation, structured DOM perception, LLM reasoning, browser security, and human-in-the-loop oversight into one transparent system.
 
-Instead of manually navigating multiple pages and filling out repetitive forms, students can explain what they need while an AI agent assists with the actual browser workflow.
-
-**Our goal is not just to automate clicks — it is to build a reliable, secure, and user-controlled autonomous web agent for academic workflows.**
+**Our goal is not just to automate clicks — it is to build a reliable, general-purpose, security-first autonomous web assistant with honest evidence verification.**
 
 ---
 
@@ -408,4 +392,4 @@ Developed as part of an AI Hackathon project.
 
 ---
 
-**CampusPilot — Your College Portal, One Conversation Away.**
+**JARVIS — Your Autonomous AI Browser Assistant.**

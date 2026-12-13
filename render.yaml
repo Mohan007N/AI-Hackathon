@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: campuspilot-backend
+    name: jarvis-backend
     env: docker
     dockerfilePath: ./backend/Dockerfile
     dockerContext: ./backend
@@ -12,7 +12,7 @@ services:
       - key: GROQ_API_KEY
         sync: false
       - key: GROQ_MODEL
-        value: openai/gpt-oss-20b
+        value: openai/gpt-oss-120b
       - key: GROQ_BASE_URL
         value: https://api.groq.com/openai/v1
       - key: LLM_PROVIDER

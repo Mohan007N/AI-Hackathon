@@ -1,5 +1,5 @@
 """
-Tests for CampusPilot frontend automation route: POST /api/automation/execute.
+Tests for JARVIS frontend automation route: POST /api/automation/execute.
 """
 
 from __future__ import annotations

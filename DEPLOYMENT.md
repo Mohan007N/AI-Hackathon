@@ -1,6 +1,6 @@
-# CampusPilot Deployment Guide
+# JARVIS Deployment Guide
 
-CampusPilot is architected as an autonomous browser AI agent with a **FastAPI + Playwright backend** and a **Vite + React frontend**.
+JARVIS ("Your Autonomous AI Browser Assistant") is architected as a general-purpose autonomous browser AI agent with a **FastAPI + Playwright backend** and a **Vite + React frontend**.
 
 This guide explains how to deploy:
 - **Backend**: [Render](https://render.com) (Docker Web Service with Playwright Chromium)
@@ -21,7 +21,7 @@ This guide explains how to deploy:
    * `PORTAL_URL`: (Optional) College or test portal base URL
    * `TEAM_CODE`: (Optional) Your team code
 7. Click **Apply**. Render will build the container using the official Microsoft Playwright image and deploy.
-8. Once deployed, copy your backend URL (e.g. `https://campuspilot-backend.onrender.com`).
+8. Once deployed, copy your backend URL (e.g. `https://jarvis-backend.onrender.com`).
 
 ---
 
@@ -30,7 +30,7 @@ If deploying without Blueprint:
 1. In Render Dashboard, click **New +** > **Web Service**.
 2. Connect your GitHub repository.
 3. Configure settings:
-   * **Name**: `campuspilot-backend`
+   * **Name**: `jarvis-backend`
    * **Language / Environment**: `Docker`
    * **Dockerfile Path**: `./backend/Dockerfile`
    * **Docker Build Context**: `./backend`
@@ -39,7 +39,7 @@ If deploying without Blueprint:
    | Key | Value | Notes |
    |---|---|---|
    | `GROQ_API_KEY` | `gsk_...` | From [Groq Console](https://console.groq.com/keys) |
-   | `GROQ_MODEL` | `openai/gpt-oss-20b` | Or any supported Groq model |
+   | `GROQ_MODEL` | `openai/gpt-oss-120b` | Default primary Groq model (with automatic fallback) |
    | `LLM_PROVIDER` | `groq` | |
    | `BROWSER_HEADLESS` | `true` | Headless execution on cloud VM |
    | `APP_ENV` | `production` | |
@@ -64,7 +64,7 @@ If deploying without Blueprint:
    |---|---|
    | `VITE_AUTOMATION_API_URL` | `https://your-backend.onrender.com` (from Part 1) |
 6. Click **Deploy**.
-7. Vercel will build and assign a domain (e.g., `https://campuspilot.vercel.app`).
+7. Vercel will build and assign a domain (e.g., `https://jarvis-browser-agent.vercel.app`).
 
 ---
 
@@ -72,7 +72,7 @@ If deploying without Blueprint:
 
 1. In your **Render Dashboard** for the backend service:
    * Go to **Environment**.
-   * Set `FRONTEND_URL` to your Vercel URL (e.g., `https://campuspilot.vercel.app`).
+   * Set `FRONTEND_URL` to your Vercel URL (e.g., `https://jarvis-browser-agent.vercel.app`).
    * Save changes (triggers an instant re-deploy with updated CORS headers).
 2. Open your Vercel frontend in your browser.
 3. Check the status indicator in the top right:

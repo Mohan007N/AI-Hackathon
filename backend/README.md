@@ -1,8 +1,8 @@
-# Safe Web Interactive Agent — Backend
+# JARVIS — Autonomous AI Browser Agent (Backend)
 
-> **PS-11 Hackathon** | Python 3.11+ | FastAPI | Playwright | OpenRouter
+> **Your Autonomous AI Browser Assistant** | Python 3.11+ | FastAPI | Playwright | Groq API
 
-An autonomous AI backend that lets students give natural-language instructions to navigate their college portal — checking electives, downloading hall tickets, registering electives, checking fees, and submitting leave — all with **prompt-injection protection** and **official organizer confirmation** before every irreversible action.
+An autonomous AI browser backend that accepts any target website URL and natural-language goal — searching websites, comparing products, extracting tables/text, navigating forms/dropdowns, downloading verified artifacts, and handling multi-step authenticated flows — enforced by **SSRF/redirect validation**, **prompt-injection protection**, **single-use human approvals**, and **independent evidence verification**.
 
 ---
 
@@ -27,12 +27,13 @@ FastAPI Backend (main.py)
     └── ml/predictor.py                   ← TF-IDF + L2 Logistic Regression classifier
         │
         ▼
-  services/task_manager.py       ← Orchestrates approved agent workflow
+  services/task_manager.py       ← Orchestrates Observe→Reason→Validate→Act→Verify loop
     ├── portal_service.py        ← Organizer portal API client
-    ├── llm_service.py           ← OpenRouter → structured action plan
-    ├── browser_service.py       ← Playwright Chromium automation
-    ├── security_service.py      ← Webpage DOM prompt-injection scanner
-    ├── approval_service.py      ← Official confirm.py gate (irreversible actions)
+    ├── llm_service.py           ← Groq (`openai/gpt-oss-120b` + fallback chain) → structured action plan
+    ├── browser_service.py       ← Playwright Chromium (visible locally, Shadow DOM / iframe / modal aware)
+    ├── security_service.py      ← Webpage DOM prompt-injection scanner & target validation
+    ├── approval_service.py      ← Single-use approval & optional official confirm.py gate
+    ├── task_persistence.py      ← SQLite persistence for task state & single-use approvals
     └── report_service.py        ← Final report submission
         │
         ▼
@@ -140,15 +141,18 @@ copy .env.example .env
 
 | Variable | Required | Description |
 |---|---|---|
-| `PORTAL_URL` | ✅ | Organizer portal base URL (no trailing slash) |
-| `TEAM_CODE` | ✅ | Your hackathon team code (sent in `X-Team-Code` header) |
-| `OPENROUTER_API_KEY` | ✅ | OpenRouter API key |
-| `OPENROUTER_MODEL` | ✅ | Model name, e.g. `openai/gpt-4o-mini` |
-| `FRONTEND_URL` | ✅ | React dev server URL for CORS |
-| `LOG_DIRECTORY` | — | Path for JSONL logs (default: `logs/`) |
-| `BROWSER_HEADLESS` | — | `true` / `false` (default: `true`) |
+| `LLM_PROVIDER` | ✅ | Primary LLM provider (`groq`) |
+| `GROQ_API_KEY` | ✅ | Groq API key (`gsk_...`) |
+| `GROQ_MODEL` | ✅ | Primary model (default: `openai/gpt-oss-120b`) |
+| `GROQ_BASE_URL` | — | Groq OpenAI-compatible base URL (`https://api.groq.com/openai/v1`) |
+| `FRONTEND_URL` | — | React dev/production URL for CORS |
+| `LOG_DIRECTORY` | — | Path for JSONL logs & screenshots (default: `logs/`) |
+| `BROWSER_HEADLESS` | — | `false` locally (visible Chromium) / `true` on cloud containers |
 | `BROWSER_TIMEOUT_MS` | — | Playwright timeout in ms (default: `30000`) |
+| `MAX_STEPS` | — | Maximum autonomous loop iterations (default: `25`) |
+| `APPROVAL_TIMEOUT_SECONDS` | — | Wait timeout before pending approval expires (default: `300`) |
 | `HTTP_TIMEOUT` | — | Portal HTTP timeout seconds (default: `30`) |
+| `PORTAL_URL` / `TEAM_CODE` | — | Optional organizer evaluation portal settings |
 | `DEBUG` | — | Enable verbose logging (default: `false`) |
 
 ---
@@ -252,15 +256,14 @@ def confirm(action_description: str, base_url: str, run_id: str) -> bool:
 
 ---
 
-## OpenRouter Configuration
+## Groq LLM Configuration
 
-```
-OPENROUTER_MODEL=openai/gpt-4o-mini    # cheapest, fast
-OPENROUTER_MODEL=anthropic/claude-3-haiku   # alternative
-OPENROUTER_MODEL=openai/gpt-4o        # most capable
+```env
+LLM_PROVIDER=groq
+GROQ_MODEL=openai/gpt-oss-120b
 ```
 
-Browse models at https://openrouter.ai/models
+Automatic rate-limit/model fallback chain: `openai/gpt-oss-20b` -> `llama-3.3-70b-versatile` -> `llama-3.1-8b-instant`.
 
 ---
 
@@ -321,5 +324,5 @@ playwright install chromium
 playwright install --with-deps chromium
 ```
 
-The browser runs **headless** by default (`BROWSER_HEADLESS=true`). Set to `false` for local debugging to watch the browser navigate live.
+The browser runs **visible** (`BROWSER_HEADLESS=false`) by default in local development so you can watch JARVIS navigate live. On Linux cloud deployments (e.g. Render Docker), set `BROWSER_HEADLESS=true`.
 

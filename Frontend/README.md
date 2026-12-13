@@ -1,6 +1,6 @@
-# CampusPilot — Multi-site Browser Automation Dashboard
+# JARVIS — Your Autonomous AI Browser Assistant
 
-CampusPilot is a **website-agnostic task dashboard**. It is not a college website and does not recreate any target site. A signed-in user enters a website URL, describes the required task in natural language, and can optionally provide one-time website login details. A connected browser automation backend can then interact with that site.
+JARVIS is a **website-agnostic autonomous browser agent dashboard**. A signed-in user enters any website URL, describes the required task in natural language, and can optionally provide one-time website login details. The FastAPI + Playwright backend then runs an Observe → Reason → Validate → Act → Verify loop with real-time screenshots, DOM inspection, and single-use human approvals.
 
 ## Run in VS Code
 
@@ -40,7 +40,7 @@ Task records and pending approval requests are stored separately in this browser
 
 A static React page cannot securely control arbitrary websites by itself. Real execution requires a trusted backend service with Playwright or Selenium, isolated browser sessions, secure credential/session handling, destination checks after redirects, action permissions, and server-side approval enforcement.
 
-Without a backend URL configured, CampusPilot validates and saves the task as `Not executed`. It does not open the target website, scrape it, or claim that a task succeeded.
+Without a backend URL configured, JARVIS validates and saves the task as `Not executed`. It does not open the target website, scrape it, or claim that a task succeeded.
 
 ## Connect a backend later
 
@@ -65,7 +65,7 @@ Example request body:
   "instruction": "Find my latest invoice and download it",
   "prompt": "Find my latest invoice and download it",
   "userApproved": false,
-  "source": "campuspilot-dashboard"
+  "source": "jarvis-dashboard"
 }
 ```
 
@@ -93,7 +93,7 @@ The backend must independently validate every instruction, website destination, 
 
 ## Approval queue behavior
 
-Instructions classified as consequential are not immediately sent to the automation runtime. CampusPilot creates a task record with `Needs approval` status and adds a separate item to the Approval Queue. The user can approve or reject that item from the Approvals navigation section. Rejection closes the request without browser interaction. Approval records the decision and, if an API endpoint is configured, submits a new execution request with `userApproved: true`. The backend must still enforce its own authorization, destination checks, and irreversible-action safeguards. An approval click is not itself proof of execution.
+Instructions classified as consequential pause inside JARVIS before executing irreversible browser actions. JARVIS creates a task record with `Waiting for approval` status (`pending_approval` bound to the exact action, target element, and website URL). The user must explicitly approve or deny in the live workspace or Approval Queue. Approvals are single-use tokens bound to the exact target and never cover different actions or replays. An approval click is validated server-side and is never trusted from client state alone.
 
 ## Visual design update
 

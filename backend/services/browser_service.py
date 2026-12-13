@@ -140,7 +140,7 @@ class BrowserService:
     # ── Navigation & Tracking ─────────────────────────────────────────────────
 
     async def navigate(self, url: str) -> dict[str, Any]:
-        """Navigate to URL and return metadata with strict scheme and redirect validation (Reqs 11 & 12)."""
+        """Navigate to URL and return metadata with strict pre-nav, scheme, and redirect chain validation."""
         self._require_page()
         url_clean = url.strip()
         url_lower = url_clean.lower()
@@ -150,6 +150,12 @@ class BrowserService:
             raise BrowserServiceError(
                 f"Blocked navigation to '{url}': Only HTTP and HTTPS schemes are allowed (file, data, javascript blocked)."
             )
+
+        from services.url_validator import URLValidator
+        validator = URLValidator()
+        pre_check = validator.validate(url_clean)
+        if pre_check.status == "blocked":
+            raise BrowserServiceError(f"Navigation blocked by URL security policy: {pre_check.reason}")
 
         try:
             response = await self._page.goto(url_clean, wait_until="domcontentloaded")
@@ -162,9 +168,23 @@ class BrowserService:
             title = await self._page.title()
             self._navigation_history.append(current_url)
 
-            # Requirement 11: Validate redirects
-            from services.url_validator import URLValidator
-            validator = URLValidator()
+            # Inspect HTTP redirect chain hops (MAX_REDIRECTS & per-hop validation)
+            chain_urls: list[str] = []
+            if response and getattr(response, "request", None):
+                req = response.request
+                hops = []
+                while getattr(req, "redirected_from", None) is not None:
+                    hops.append(req.url)
+                    req = req.redirected_from
+                hops.reverse()
+                chain_urls = hops
+
+            if chain_urls:
+                chain_check = validator.validate_redirect_chain(url_clean, chain_urls)
+                if chain_check.status == "blocked":
+                    raise BrowserServiceError(f"Navigation blocked by redirect chain policy: {chain_check.reason}")
+
+            # Validate final landed URL against original URL
             redirect_check = validator.validate_redirect(url_clean, current_url)
             if redirect_check.status == "blocked":
                 raise BrowserServiceError(f"Navigation blocked by redirect security policy: {redirect_check.reason}")
@@ -178,6 +198,22 @@ class BrowserService:
             raise
         except Exception as exc:
             raise BrowserServiceError(f"Navigation to {url} failed: {exc}") from exc
+
+    async def refresh(self) -> dict[str, Any]:
+        """Reload the current page and revalidate destination URL."""
+        self._require_page()
+        orig_url = self._page.url
+        response = await self._page.reload(wait_until="domcontentloaded")
+        try:
+            await self._page.wait_for_load_state("networkidle", timeout=2500)
+        except Exception:
+            pass
+        current_url = self._page.url
+        from services.url_validator import URLValidator
+        redir = URLValidator().validate_redirect(orig_url, current_url)
+        if redir.status == "blocked":
+            raise BrowserServiceError(f"Reload blocked by redirect policy: {redir.reason}")
+        return {"url": current_url, "title": await self._page.title(), "status": response.status if response else None}
 
     async def set_content(self, html: str) -> None:
         """Set HTML content directly in the browser page."""
@@ -258,24 +294,44 @@ class BrowserService:
             ]
             filled_user = await self._try_fill(u_selectors, username)
 
-        # 2. Fill Password (never log value)
-        filled_pass = False
-        try:
-            pass_field = self._page.get_by_label(re.compile(r"password|passcode", re.I))
-            if await pass_field.count() > 0:
-                await pass_field.first.fill(password)
-                filled_pass = True
-        except Exception:
-            pass
-
-        if not filled_pass:
+        # 2. Fill Password (supports single-step and multi-step Next -> Password login flows)
+        async def _try_fill_password() -> bool:
+            try:
+                pass_field = self._page.get_by_label(re.compile(r"password|passcode", re.I))
+                if await pass_field.count() > 0 and await pass_field.first.is_visible():
+                    await pass_field.first.fill(password)
+                    return True
+            except Exception:
+                pass
             p_selectors = password_selectors or [
                 'input[type="password"]',
                 'input[autocomplete="current-password"]',
                 'input[name*="pass" i]',
                 'input[id*="pass" i]',
             ]
-            filled_pass = await self._try_fill(p_selectors, password)
+            return await self._try_fill(p_selectors, password)
+
+        filled_pass = await _try_fill_password()
+
+        # Multi-step login flow (e.g. username/email on step 1 -> click Next -> password on step 2)
+        if filled_user and not filled_pass:
+            try:
+                next_btn = self._page.get_by_role("button", name=re.compile(r"next|continue|proceed|submit|log\s*in|sign\s*in", re.I))
+                if await next_btn.count() > 0:
+                    await next_btn.first.click(timeout=3000)
+                else:
+                    await self._page.keyboard.press("Enter")
+                try:
+                    await self._page.wait_for_load_state("domcontentloaded", timeout=6000)
+                except Exception:
+                    pass
+                try:
+                    await self._page.locator('input[type="password"]').first.wait_for(state="visible", timeout=5000)
+                except Exception:
+                    pass
+                filled_pass = await _try_fill_password()
+            except Exception as step_err:
+                logger.debug("Multi-step login transition check failed: %s", step_err)
 
         if not filled_user or not filled_pass:
             logger.error("Login form fields not found on %s", portal_url)
@@ -365,12 +421,41 @@ class BrowserService:
             expiry_keywords = [
                 "session expired",
                 "session has timed out",
+                "session timed out",
                 "please log in again",
                 "please sign in again",
                 "invalid session",
                 "login required",
             ]
             return any(k in text for k in expiry_keywords)
+        except Exception:
+            return False
+
+    async def is_logged_out(self) -> bool:
+        """Detect explicit logout banners, sign-out redirects, or forced return to login."""
+        self._require_page()
+        try:
+            url_lower = self._page.url.lower()
+            if any(seg in url_lower for seg in ("/logout", "/logged-out", "/signed-out", "/login", "/signin")):
+                return True
+
+            text = (await self.get_page_text()).lower()
+            logout_keywords = [
+                "you have been logged out",
+                "you have been signed out",
+                "successfully logged out",
+                "successfully signed out",
+                "logged out",
+                "signed out",
+                "session ended",
+            ]
+            if any(k in text for k in logout_keywords):
+                return True
+
+            pass_inputs = self._page.locator('input[type="password"]')
+            if await pass_inputs.count() > 0 and await pass_inputs.first.is_visible():
+                return True
+            return False
         except Exception:
             return False
 
@@ -467,68 +552,189 @@ class BrowserService:
 
     async def extract_page_structure(self) -> dict[str, Any]:
         """
-        Return comprehensive semantic snapshot of the page for reasoning (Issue C).
-        Assigns temporary element IDs (elem_1, elem_2, ...) to observed interactive elements.
+        Return comprehensive semantic snapshot of the page for reasoning:
+        - Traverses main DOM, open Shadow DOM roots, and accessible iframes
+        - Preserves parent/section/modal/row context to resolve duplicate labels
+        - Extracts forms summary, modal dialogs, dropdown options, tables, and interactive elements
+        - Assigns temporary element IDs (elem_1, elem_2, ...)
         """
         self._require_page()
         url = self._page.url
         title = await self._page.title()
         text = await self.get_page_text()
 
-        # Extract structured interactive elements with temporary element IDs
-        structured_elements = []
+        dom_data: dict[str, Any] = {"elements": [], "modals": [], "forms": []}
         try:
-            structured_elements = await self._page.evaluate(
+            dom_data = await self._page.evaluate(
                 """() => {
                     let counter = 1;
                     const items = [];
-                    // Reset previous data-agent-id tags
-                    document.querySelectorAll('[data-agent-id]').forEach(el => el.removeAttribute('data-agent-id'));
+                    const modals = [];
+                    const forms = [];
+                    const selector = 'button, a, input, select, textarea, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="option"], [onclick], [data-action], [tabindex], summary, [class*="btn"], [class*="button"], [class*="action"], [class*="more"], [class*="dropdown"], [class*="menu"], [aria-haspopup]';
 
-                    const candidates = document.querySelectorAll(
-                        'button, a, input, select, textarea, [role="button"], [role="link"], [role="tab"], [onclick], [data-action], [tabindex], summary, [class*="btn"], [class*="button"], [class*="action"], [class*="more"], [class*="dropdown"], [class*="menu"], [aria-haspopup]'
-                    );
+                    function getParentContext(el) {
+                        const dialog = el.closest('dialog[open], [role="dialog"], [aria-modal="true"]');
+                        if (dialog) {
+                            const h = dialog.querySelector('h1, h2, h3, h4');
+                            const lbl = dialog.getAttribute('aria-label') || (h ? h.innerText : '');
+                            if (lbl) return ('Dialog: ' + lbl.trim().replace(/\\s+/g, ' ')).slice(0, 60);
+                        }
+                        const row = el.closest('tr');
+                        if (row) {
+                            const rowText = (row.innerText || '').trim().replace(/\\s+/g, ' ');
+                            if (rowText) return ('Row: ' + rowText).slice(0, 70);
+                        }
+                        const form = el.closest('form');
+                        if (form) {
+                            const fName = form.getAttribute('aria-label') || form.getAttribute('name') || form.id;
+                            const h = form.querySelector('h1, h2, h3, h4, legend');
+                            const ctx = h ? h.innerText : fName;
+                            if (ctx) return ('Form: ' + String(ctx).trim().replace(/\\s+/g, ' ')).slice(0, 60);
+                        }
+                        const card = el.closest('section, article, aside, nav, header, footer, li, [aria-label]');
+                        if (card) {
+                            const aria = card.getAttribute('aria-label');
+                            const h = card.querySelector('h1, h2, h3, h4');
+                            const ctx = aria || (h ? h.innerText : '');
+                            if (ctx) return String(ctx).trim().replace(/\\s+/g, ' ').slice(0, 60);
+                        }
+                        return '';
+                    }
 
-                    for (const el of candidates) {
-                        const style = window.getComputedStyle(el);
-                        const isHidden = (
-                            style.display === 'none' ||
-                            style.visibility === 'hidden' ||
-                            style.opacity === '0' ||
-                            (style.position !== 'fixed' && el.offsetParent === null && el.tagName.toLowerCase() !== 'body')
-                        );
-                        if (isHidden) {
-                            continue;
+                    function clearOldIds(root) {
+                        if (!root || !root.querySelectorAll) return;
+                        root.querySelectorAll('[data-agent-id]').forEach(el => el.removeAttribute('data-agent-id'));
+                    }
+
+                    function inspectRoot(root, isShadow, frameUrl) {
+                        if (!root || !root.querySelectorAll || items.length >= 110) return;
+
+                        if (!isShadow) {
+                            root.querySelectorAll('dialog[open], [role="dialog"], [aria-modal="true"]').forEach(d => {
+                                const st = window.getComputedStyle(d);
+                                if (st.display !== 'none' && st.visibility !== 'hidden') {
+                                    const mTxt = (d.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 220);
+                                    if (mTxt && modals.length < 4) modals.push(mTxt);
+                                }
+                            });
+                            root.querySelectorAll('form').forEach(fm => {
+                                if (forms.length >= 6) return;
+                                const fFields = Array.from(fm.querySelectorAll('input, select, textarea')).slice(0, 8).map(fld => {
+                                    const ft = (fld.getAttribute('type') || fld.tagName.toLowerCase()).toLowerCase();
+                                    return fld.getAttribute('name') || fld.getAttribute('placeholder') || fld.id || ft;
+                                }).filter(Boolean);
+                                if (fFields.length > 0) {
+                                    forms.push({
+                                        id: fm.id || fm.getAttribute('name') || ('form_' + (forms.length + 1)),
+                                        fields: fFields,
+                                    });
+                                }
+                            });
                         }
 
-                        const eid = 'elem_' + (counter++);
-                        el.setAttribute('data-agent-id', eid);
+                        const candidates = root.querySelectorAll(selector);
+                        for (const el of candidates) {
+                            if (items.length >= 110) break;
+                            const style = window.getComputedStyle(el);
+                            const rect = el.getBoundingClientRect();
+                            const isHidden = (
+                                style.display === 'none' ||
+                                style.visibility === 'hidden' ||
+                                style.opacity === '0' ||
+                                (rect.width === 0 && rect.height === 0) ||
+                                (style.position !== 'fixed' && !isShadow && el.offsetParent === null && el.tagName.toLowerCase() !== 'body')
+                            );
+                            if (isHidden) continue;
 
-                        const tag = el.tagName.toLowerCase();
-                        const role = el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag);
-                        const txt = (el.innerText || el.value || '').trim().replace(/\\s+/g, ' ');
-                        const placeholder = el.getAttribute('placeholder') || '';
-                        const name = el.getAttribute('name') || '';
-                        const ariaLabel = el.getAttribute('aria-label') || '';
-                        const type = el.getAttribute('type') || '';
+                            const eid = 'elem_' + (counter++);
+                            el.setAttribute('data-agent-id', eid);
 
-                        items.push({
-                            id: eid,
-                            tag: tag,
-                            role: role,
-                            text: txt.slice(0, 100),
-                            placeholder: placeholder,
-                            name: name,
-                            aria_label: ariaLabel,
-                            type: type,
+                            const tag = el.tagName.toLowerCase();
+                            const type = (el.getAttribute('type') || '').toLowerCase();
+                            const role = el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag);
+                            let labelFor = '';
+                            if (el.id && root.querySelector) {
+                                try {
+                                    const lbl = root.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+                                    if (lbl) labelFor = (lbl.innerText || '').trim().replace(/\\s+/g, ' ');
+                                } catch (e) {}
+                            }
+                            const txt = (el.innerText || (type === 'password' ? '' : el.value) || labelFor || '').trim().replace(/\\s+/g, ' ');
+                            const placeholder = el.getAttribute('placeholder') || '';
+                            const name = el.getAttribute('name') || '';
+                            const ariaLabel = el.getAttribute('aria-label') || '';
+                            const href = tag === 'a' ? (el.getAttribute('href') || '') : '';
+                            const inModal = Boolean(el.closest && el.closest('dialog[open], [role="dialog"], [aria-modal="true"]'));
+                            const parentCtx = getParentContext(el);
+
+                            const item = {
+                                id: eid,
+                                tag: tag,
+                                role: role,
+                                text: txt.slice(0, 120),
+                                label: labelFor.slice(0, 80),
+                                placeholder: placeholder,
+                                name: name,
+                                aria_label: ariaLabel,
+                                type: type,
+                                parent_context: parentCtx,
+                                in_modal: inModal,
+                                disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
+                            };
+                            if (href) item.href = href.slice(0, 180);
+                            if (tag === 'select') {
+                                item.options = Array.from(el.options || []).slice(0, 14).map(o => (o.text || o.value || '').trim()).filter(Boolean);
+                                const selOpt = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
+                                if (selOpt) item.selected_value = (selOpt.text || selOpt.value || '').trim();
+                            }
+                            if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {
+                                item.checked = Boolean(el.checked);
+                            }
+                            if ((tag === 'input' || tag === 'textarea') && type !== 'password' && el.value) {
+                                item.value_preview = String(el.value).slice(0, 60);
+                            } else if (type === 'password') {
+                                item.value_preview = '[MASKED]';
+                            }
+                            if (isShadow) item.shadow = true;
+                            if (frameUrl) item.frame_url = frameUrl;
+                            items.push(item);
+                        }
+
+                        // Walk open Shadow DOM roots safely
+                        root.querySelectorAll('*').forEach(hostEl => {
+                            if (hostEl.shadowRoot && items.length < 110) {
+                                clearOldIds(hostEl.shadowRoot);
+                                inspectRoot(hostEl.shadowRoot, true, frameUrl);
+                            }
                         });
-                        if (items.length >= 60) break;
+
+                        // Walk accessible same-origin iframes safely
+                        if (!isShadow) {
+                            root.querySelectorAll('iframe').forEach(iframeEl => {
+                                try {
+                                    const fDoc = iframeEl.contentDocument || (iframeEl.contentWindow && iframeEl.contentWindow.document);
+                                    if (fDoc && items.length < 110) {
+                                        clearOldIds(fDoc);
+                                        inspectRoot(fDoc, false, (iframeEl.src || 'iframe').slice(0, 80));
+                                    }
+                                } catch (e) {}
+                            });
+                        }
                     }
-                    return items;
+
+                    clearOldIds(document);
+                    inspectRoot(document, false, '');
+                    return { elements: items, modals: modals, forms: forms };
                 }"""
             )
         except Exception as exc:
             logger.debug("Structured element extraction fallback: %s", exc)
+
+        structured_elements = dom_data.get("elements", []) if isinstance(dom_data, dict) else []
+        modals = dom_data.get("modals", []) if isinstance(dom_data, dict) else []
+        forms = dom_data.get("forms", []) if isinstance(dom_data, dict) else []
+        frames_count = len(self._page.frames) if self._page else 1
 
         # Update element registry
         self._element_registry = {item["id"]: item for item in structured_elements if "id" in item}
@@ -539,19 +745,89 @@ class BrowserService:
         return {
             "url": url,
             "title": title,
-            "text_snippet": text[:1200] if text else "",
+            "text_snippet": text[:3000] if text else "",
             "elements": structured_elements,
             "interactive": interactive,
             "tables_count": len(tables),
-            "tables": tables[:3],
+            "tables": tables[:5],
+            "modals": modals,
+            "forms": forms,
+            "frames_count": frames_count,
         }
 
+    async def extract_table(self) -> list[list[list[str]]]:
+        """Extract all tables on page (Section 6 general action support)."""
+        return await self.extract_tables()
+
+    async def extract_links(self) -> list[dict[str, str]]:
+        """Extract visible links and href destinations on page (Section 6 general action support)."""
+        self._require_page()
+        try:
+            return await self._page.evaluate(
+                """() => Array.from(document.querySelectorAll('a[href]'))
+                    .slice(0, 50)
+                    .map(a => ({
+                        text: (a.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 100),
+                        href: (a.href || a.getAttribute('href') || '').slice(0, 200)
+                    }))
+                    .filter(x => x.text || x.href)"""
+            )
+        except Exception as exc:
+            logger.debug("extract_links failed: %s", exc)
+            return []
+
+    async def extract_page_information(self) -> dict[str, Any]:
+        """Return full extracted DOM, headings, forms, modals, tables, and text snippet."""
+        return await self.extract_page_structure()
+
+    async def wait_for_element(self, target: str, timeout_ms: int = 8000) -> bool:
+        """Wait for a dynamically rendered element to become visible (Section 6)."""
+        self._require_page()
+        if not target or not target.strip():
+            await asyncio.sleep(1.0)
+            return True
+        t = target.strip()
+        try:
+            if re.match(r"^elem_\d+$", t):
+                loc = self._page.locator(f"[data-agent-id='{t}']").first
+                await loc.wait_for(state="visible", timeout=timeout_ms)
+                return True
+            t_re = re.compile(re.escape(t), re.I)
+            for candidate in [
+                self._page.get_by_role("button", name=t_re).first,
+                self._page.get_by_role("link", name=t_re).first,
+                self._page.get_by_text(t_re).first,
+                self._page.locator(t).first if (t.startswith("#") or t.startswith(".") or t.startswith("[")) else None,
+            ]:
+                if candidate is None:
+                    continue
+                try:
+                    await candidate.wait_for(state="visible", timeout=min(timeout_ms, 2500))
+                    return True
+                except Exception:
+                    continue
+        except Exception as exc:
+            logger.debug("wait_for_element failed for '%s': %s", t, exc)
+        return False
+
     # ── Semantic Element Actions ──────────────────────────────────────────────
+
+    async def _locate_agent_id(self, eid: str):
+        """Find element with data-agent-id across main document and accessible child frames."""
+        for ctx in [self._page, *list(getattr(self._page, "frames", []) or [])]:
+            try:
+                loc = ctx.locator(f"[data-agent-id='{eid}']")
+                if await loc.count() > 0:
+                    return loc.first
+            except Exception:
+                continue
+        return None
 
     async def click_element(self, description: str, element_type: Optional[str] = None) -> bool:
         """
         Click an element identified by temporary element_id (e.g. elem_1) or fuzzy semantic text.
-        Supports changing button text, synonyms, and dynamic layouts.
+        Verifies element attachment/visibility/enabled state, handles shadow DOM & iframes,
+        supports duplicate labels via parent container context, and falls back across strategies.
         """
         self._require_page()
         if not description or not description.strip():
@@ -562,24 +838,29 @@ class BrowserService:
         # 0. Check if description is a temporary element_id (e.g. elem_1, elem_14)
         if re.match(r"^elem_\d+$", desc):
             try:
-                loc = self._page.locator(f"[data-agent-id='{desc}']")
-                if await loc.count() > 0:
+                loc = await self._locate_agent_id(desc)
+                if loc is not None and await loc.is_visible() and await loc.is_enabled():
                     try:
-                        await loc.first.click(timeout=3000)
+                        await loc.scroll_into_view_if_needed(timeout=2000)
                     except Exception:
-                        await loc.first.click(force=True, timeout=3000)
+                        pass
+                    try:
+                        await loc.click(timeout=3000)
+                    except Exception:
+                        await loc.click(force=True, timeout=3000)
                     await self._page.wait_for_load_state("domcontentloaded")
                     try:
                         await self._page.wait_for_load_state("networkidle", timeout=2500)
                     except Exception:
                         pass
                     return True
+                logger.warning("Element '%s' is missing, stale, or disabled on current DOM.", desc)
+                return False
             except Exception as eid_err:
                 logger.debug("Direct click by element_id '%s' failed: %s", desc, eid_err)
+                return False
 
-        pattern = re.compile(re.escape(desc), re.IGNORECASE)
-
-        # Synonym map for student portal actions
+        # Synonym map for general & portal actions
         synonyms = [desc]
         lower_desc = desc.lower()
         if "register" in lower_desc:
@@ -591,106 +872,210 @@ class BrowserService:
         elif "fee" in lower_desc:
             synonyms.extend(["pay fee", "make payment", "pay now", "view dues"])
 
-        for cand in synonyms:
-            cand_re = re.compile(re.escape(cand), re.IGNORECASE)
-            try:
-                # 1. Try button role
-                btn = self._page.get_by_role("button", name=cand_re)
-                if await btn.count() > 0:
-                    try:
-                        await btn.first.click(timeout=3000)
-                    except Exception:
-                        await btn.first.click(force=True, timeout=3000)
-                    await self._page.wait_for_load_state("domcontentloaded")
-                    return True
+        for ctx in [self._page, *list(getattr(self._page, "frames", []) or [])]:
+            for cand in synonyms:
+                cand_re = re.compile(re.escape(cand), re.IGNORECASE)
+                try:
+                    for role_name in ("button", "link", "tab", "menuitem"):
+                        el_loc = ctx.get_by_role(role_name, name=cand_re)
+                        if await el_loc.count() > 0:
+                            first_el = el_loc.first
+                            if await first_el.is_visible():
+                                try:
+                                    await first_el.scroll_into_view_if_needed(timeout=2000)
+                                except Exception:
+                                    pass
+                                try:
+                                    await first_el.click(timeout=3000)
+                                except Exception:
+                                    await first_el.click(force=True, timeout=3000)
+                                await self._page.wait_for_load_state("domcontentloaded")
+                                return True
 
-                # 2. Try link role
-                lnk = self._page.get_by_role("link", name=cand_re)
-                if await lnk.count() > 0:
-                    try:
-                        await lnk.first.click(timeout=3000)
-                    except Exception:
-                        await lnk.first.click(force=True, timeout=3000)
-                    await self._page.wait_for_load_state("domcontentloaded")
-                    return True
-
-                # 3. Try tab role
-                tab = self._page.get_by_role("tab", name=cand_re)
-                if await tab.count() > 0:
-                    try:
-                        await tab.first.click(timeout=3000)
-                    except Exception:
-                        await tab.first.click(force=True, timeout=3000)
-                    return True
-
-                # 4. Fallback to get_by_text
-                txt = self._page.get_by_text(cand_re)
-                if await txt.count() > 0:
-                    try:
-                        await txt.first.click(timeout=3000)
-                    except Exception:
-                        await txt.first.click(force=True, timeout=3000)
-                    await self._page.wait_for_load_state("domcontentloaded")
-                    return True
-            except Exception as exc:
-                logger.debug("Click candidate '%s' failed: %s", cand, exc)
-                continue
-
-        # Row-scoped action button search (e.g. "OE200 More", "OE200 Drop", "Course101 Select")
-        words = desc.split()
-        if len(words) >= 2:
-            row_id = words[0]
-            btn_txt = " ".join(words[1:])
-            try:
-                row_loc = self._page.locator(f"tr:has-text('{row_id}'), div:has-text('{row_id}'), li:has-text('{row_id}')").last
-                if await row_loc.count() > 0:
-                    btn = row_loc.locator(f"button, a, [role='button'], [data-agent-id], :text('{btn_txt}')").filter(
-                        has_text=re.compile(re.escape(btn_txt), re.IGNORECASE)
-                    )
-                    if await btn.count() > 0:
+                    txt = ctx.get_by_text(cand_re)
+                    if await txt.count() > 0 and await txt.first.is_visible():
                         try:
-                            await btn.first.click(timeout=3000)
+                            await txt.first.scroll_into_view_if_needed(timeout=2000)
                         except Exception:
-                            await btn.first.click(force=True, timeout=3000)
+                            pass
+                        try:
+                            await txt.first.click(timeout=3000)
+                        except Exception:
+                            await txt.first.click(force=True, timeout=3000)
                         await self._page.wait_for_load_state("domcontentloaded")
                         return True
-            except Exception as row_err:
-                logger.debug("Row-scoped click for '%s' '%s' failed: %s", row_id, btn_txt, row_err)
+                except Exception as exc:
+                    logger.debug("Click candidate '%s' failed: %s", cand, exc)
+                    continue
+
+        # Container/row-scoped duplicate-label action search (e.g. "OE200 More", "Pro Plan Select", "Plan Beta Select")
+        words = desc.split()
+        if len(words) >= 2:
+            for split_idx in (len(words) - 1, 1):
+                ctx_phrase = " ".join(words[:split_idx])
+                btn_txt = " ".join(words[split_idx:])
+                try:
+                    container_loc = self._page.locator(
+                        f"dialog:has-text('{ctx_phrase}'), section:has-text('{ctx_phrase}'), article:has-text('{ctx_phrase}'), "
+                        f"tr:has-text('{ctx_phrase}'), li:has-text('{ctx_phrase}'), div:has-text('{ctx_phrase}')"
+                    ).last
+                    if await container_loc.count() > 0:
+                        btn = container_loc.locator(f"button, a, [role='button'], [data-agent-id], :text('{btn_txt}')").filter(
+                            has_text=re.compile(re.escape(btn_txt), re.IGNORECASE)
+                        )
+                        if await btn.count() > 0:
+                            try:
+                                await btn.first.scroll_into_view_if_needed(timeout=2000)
+                            except Exception:
+                                pass
+                            try:
+                                await btn.first.click(timeout=3000)
+                            except Exception:
+                                await btn.first.click(force=True, timeout=3000)
+                            await self._page.wait_for_load_state("domcontentloaded")
+                            return True
+                except Exception as row_err:
+                    logger.debug("Container-scoped click for '%s' -> '%s' failed: %s", ctx_phrase, btn_txt, row_err)
 
         logger.warning("Could not locate clickable element for '%s'", description)
         return False
 
     async def fill_field(self, label_or_placeholder: str, value: str) -> bool:
-        """Fill a form field identified by temporary element_id, label text, or placeholder."""
+        """Fill a form field or select dropdown identified by element_id, label, placeholder, name, or search role."""
         self._require_page()
         if not label_or_placeholder:
             return False
 
         target = label_or_placeholder.strip()
 
-        # 0. Check if target is a temporary element_id (e.g. elem_2)
+        async def _fill_or_select(loc) -> bool:
+            tag = await loc.evaluate("el => el.tagName.toLowerCase()")
+            try:
+                await loc.scroll_into_view_if_needed(timeout=2000)
+            except Exception:
+                pass
+            if tag == "select":
+                try:
+                    await loc.select_option(value=value, timeout=2500)
+                    return True
+                except Exception:
+                    await loc.select_option(label=value, timeout=2500)
+                    return True
+            await loc.fill(value)
+            return True
+
+        # 0. Check if target is a temporary element_id (e.g. elem_2) across page/shadow/frames
         if re.match(r"^elem_\d+$", target):
             try:
-                loc = self._page.locator(f"[data-agent-id='{target}']")
-                if await loc.count() > 0:
-                    await loc.first.fill(value)
-                    return True
+                loc = await self._locate_agent_id(target)
+                if loc is not None and await loc.is_visible() and await loc.is_enabled():
+                    return await _fill_or_select(loc)
+                logger.warning("Target element '%s' missing, stale, or disabled for fill.", target)
+                return False
             except Exception as eid_err:
                 logger.debug("Direct fill by element_id '%s' failed: %s", target, eid_err)
+                return False
 
         try:
-            field = self._page.get_by_label(re.compile(re.escape(target), re.I))
-            if await field.count() > 0:
-                await field.first.fill(value)
-                return True
+            locators = [
+                self._page.get_by_label(re.compile(re.escape(target), re.I)),
+                self._page.get_by_placeholder(re.compile(re.escape(target), re.I)),
+                self._page.get_by_role("combobox", name=re.compile(re.escape(target), re.I)),
+                self._page.get_by_role("searchbox", name=re.compile(re.escape(target), re.I)),
+                self._page.get_by_role("textbox", name=re.compile(re.escape(target), re.I)),
+                self._page.locator(f"input[name*='{target}' i], textarea[name*='{target}' i], select[name*='{target}' i]"),
+                self._page.locator(f"input[aria-label*='{target}' i], textarea[aria-label*='{target}' i], select[aria-label*='{target}' i]"),
+                self._page.locator(f"input[id*='{target}' i], textarea[id*='{target}' i], select[id*='{target}' i]"),
+            ]
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_-]*$", target):
+                locators.insert(0, self._page.locator(f"#{target}"))
 
-            field = self._page.get_by_placeholder(re.compile(re.escape(target), re.I))
-            if await field.count() > 0:
-                await field.first.fill(value)
-                return True
+            for locator in locators:
+                if await locator.count() > 0:
+                    return await _fill_or_select(locator.first)
+
+            if "search" in target.lower() or "query" in target.lower():
+                search_loc = self._page.locator("input[type='search'], input[name='q'], input[name='search'], textarea[name='q'], [role='searchbox']")
+                if await search_loc.count() > 0:
+                    return await _fill_or_select(search_loc.first)
         except Exception as exc:
             logger.warning("fill_field failed for '%s': %s", target, exc)
 
+        return False
+
+    async def select_option(self, target: str, value: str) -> bool:
+        """Select an option in a <select> dropdown."""
+        self._require_page()
+        return await self.fill_field(target, value)
+
+    async def scroll(self, direction_or_target: str = "down") -> bool:
+        """Scroll the viewport down/up/top/bottom or scroll a specific element into view."""
+        self._require_page()
+        d = (direction_or_target or "down").strip().lower()
+        try:
+            if re.match(r"^elem_\d+$", d):
+                loc = self._page.locator(f"[data-agent-id='{d}']")
+                if await loc.count() > 0:
+                    await loc.first.scroll_into_view_if_needed(timeout=3000)
+                    return True
+            if d == "up":
+                await self._page.evaluate("window.scrollBy(0, -Math.max(500, window.innerHeight * 0.8))")
+            elif d == "top":
+                await self._page.evaluate("window.scrollTo(0, 0)")
+            elif d == "bottom":
+                await self._page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            else:
+                await self._page.evaluate("window.scrollBy(0, Math.max(500, window.innerHeight * 0.8))")
+            await asyncio.sleep(0.3)
+            return True
+        except Exception as exc:
+            logger.debug("Scroll failed (%s): %s", d, exc)
+            return False
+
+    async def press_key(self, key: str = "Enter") -> bool:
+        """Press a keyboard key such as Enter, Escape, Tab, or PageDown."""
+        self._require_page()
+        try:
+            key_name = (key or "Enter").strip()
+            await self._page.keyboard.press(key_name)
+            try:
+                await self._page.wait_for_load_state("domcontentloaded", timeout=3500)
+            except Exception:
+                pass
+            await asyncio.sleep(0.4)
+            return True
+        except Exception as exc:
+            logger.debug("Key press '%s' failed: %s", key, exc)
+            return False
+
+    async def go_back(self) -> bool:
+        """Navigate back in browser history."""
+        self._require_page()
+        try:
+            await self._page.go_back(wait_until="domcontentloaded", timeout=6000)
+            return True
+        except Exception as exc:
+            logger.debug("go_back failed: %s", exc)
+            return False
+
+    async def hover(self, target: str) -> bool:
+        """Hover over an element by element_id or text."""
+        self._require_page()
+        if not target:
+            return False
+        t = target.strip()
+        try:
+            if re.match(r"^elem_\d+$", t):
+                loc = self._page.locator(f"[data-agent-id='{t}']")
+                if await loc.count() > 0:
+                    await loc.first.hover(timeout=3000)
+                    return True
+            loc = self._page.get_by_text(re.compile(re.escape(t), re.I))
+            if await loc.count() > 0:
+                await loc.first.hover(timeout=3000)
+                return True
+        except Exception as exc:
+            logger.debug("Hover failed on '%s': %s", target, exc)
         return False
 
     async def submit_form(self) -> None:
@@ -746,6 +1131,16 @@ class BrowserService:
         except Exception:
             return False
 
+    async def _screenshot_masks(self) -> list[Any]:
+        """Return locators for password/sensitive fields so screenshots never reveal secrets."""
+        try:
+            loc = self._page.locator('input[type="password"], [data-sensitive="true"]')
+            if await loc.count() > 0:
+                return [loc]
+        except Exception:
+            pass
+        return []
+
     async def take_screenshot(self, name: Optional[str] = None) -> Optional[str]:
         """Capture page screenshot and save to logs directory for debugging/audit."""
         self._require_page()
@@ -754,7 +1149,14 @@ class BrowserService:
             log_dir.mkdir(parents=True, exist_ok=True)
             filename = f"screenshot_{name or int(asyncio.get_event_loop().time())}.png"
             dest = log_dir / filename
-            await self._page.screenshot(path=str(dest), full_page=True)
+            masks = await self._screenshot_masks()
+            await self._page.screenshot(
+                path=str(dest),
+                full_page=False,
+                timeout=8000,
+                animations="disabled",
+                mask=masks if masks else None,
+            )
             return str(dest)
         except Exception as exc:
             logger.warning("Screenshot capture failed: %s", exc)
@@ -765,7 +1167,14 @@ class BrowserService:
         if not self._page:
             return None
         try:
-            return await self._page.screenshot(type="png", full_page=False)
+            masks = await self._screenshot_masks()
+            return await self._page.screenshot(
+                type="png",
+                full_page=False,
+                timeout=8000,
+                animations="disabled",
+                mask=masks if masks else None,
+            )
         except Exception as exc:
             logger.debug("Screenshot capture bytes failed: %s", exc)
             return None
