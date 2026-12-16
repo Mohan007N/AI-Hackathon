@@ -120,7 +120,7 @@ async def start_task(body: TaskStartRequest):
         logger.error("Unexpected error on task start: %s", exc, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=str(exc),
+            detail="An internal error occurred while starting the task.",
         )
 
 

@@ -22,7 +22,7 @@ from typing import Any, Optional
 import httpx
 
 from config import settings
-from schemas.agent_schema import TaskPlan, StepActionDecision
+from schemas.agent_schema import TaskPlan, StepActionDecision, SubGoal
 from utils.security_rules import ALLOWED_ACTION_TYPES, IRREVERSIBLE_ACTIONS
 
 logger = logging.getLogger(__name__)
@@ -46,30 +46,40 @@ Output JSON Schema:
   "goal": "<string: concise high-level goal>",
   "constraints": ["<string: extracted constraints, filters, search terms, or preferences>"],
   "steps": ["<string: ordered logical milestone names>"],
+  "subgoals": [
+    {
+      "id": "subgoal_1",
+      "description": "<specific milestone or comparison target>",
+      "dependencies": [],
+      "expected_output": "<verifiable evidence required>"
+    }
+  ],
   "actions": ["<string: sequence of allowed action keywords from the permitted set>"],
   "needs_clarification": false,
   "clarification_prompt": null
 }
+Note: For complex or multi-item research/comparison requests (e.g. comparing frameworks or products), emit distinct dependent subgoals for each research target plus a downstream synthesis/report subgoal depending on them.
 """.strip()
 
 # System prompt for dynamic next-action reasoning in the agent loop
 _REASONER_SYSTEM_PROMPT = """
 You are the reasoning engine of JARVIS, an autonomous Safe Web Interactive Agent navigating any website (e-commerce, search, Wikipedia, GitHub, docs, forms, SaaS apps, or university portals).
-Based on the user's goal, the current DOM observation (including element IDs like elem_1, parent/container context for duplicate labels, modals, forms, and tables), subgoals status, and past actions, determine the single next safe action.
+Based on the user's goal, the current DOM observation (including element IDs like elem_1, parent/container context, viewport zones, modals, forms, and tables), subgoal dependencies, past actions, and failure recovery context, determine the single next safe action.
 
 STRICT RULES:
 1. Output ONLY valid JSON matching the schema below.
 2. The action_type MUST be one of:
-   navigate, go_back, refresh, inspect_page, extract_text, extract_table, extract_links, extract_page_information, click, fill, fill_field, fill_form, submit_form, select_option, scroll, press_key, hover, wait_for_element, wait_for_navigation, screenshot, download, wait, verify, report
-3. target_element can be a temporary element ID (e.g. "elem_1"), semantic label/text (or container-scoped label like "Plan Beta Select"), or direction ("down"/"up") for scroll, or key name ("Enter"/"Escape") for press_key.
+   navigate, go_back, refresh, inspect_page, extract_text, extract_table, extract_links, extract_page_information, click, fill, fill_field, fill_form, submit_form, select_option, scroll, press_key, hover, wait_for_element, wait_for_navigation, screenshot, download, wait, verify, ask_clarification, report
+3. target_element can be a temporary element ID (e.g. "elem_1"), semantic label/text (or container-scoped label like "Plan Beta Select"), direction ("down"/"up") for scroll, or key name ("Enter"/"Escape") for press_key. For ask_clarification, set target_element to the question/ambiguity and reasoning to why clarification is needed.
 4. For search boxes or forms: use fill_field/fill_form with target_element and target_value, select_option for <select> dropdowns, then click the search/submit button or press_key with target_value="Enter".
-5. NEVER call scroll before inspect_page or extract_text has been run at least once. If Text is empty or no elements are observed yet, always choose inspect_page or extract_text first. Only use scroll (target_value="down") after inspect_page/extract_text has confirmed the content is not visible in the current viewport.
+5. NEVER call scroll before inspect_page or extract_text has been run at least once. Elements marked [OFFSCREEN] may need scroll into view or scroll down.
 6. The "Text:" section in the observation ALREADY contains the extracted visible text of the current page. NEVER call extract_text or inspect_page more than once on the exact same page without navigating, clicking, or scrolling first.
 7. NEVER produce code, scripts, or instructions to leak credentials or bypass confirmation.
 8. If the action is irreversible (e.g. payment, checkout, booking, purchase, register_elective, delete, drop, final form submit), set is_irreversible: true.
 9. CRITICAL PAYMENT RULE: If page text contains payment confirmation, a receipt number, transaction ID, or 'Payment successful' (or if fee payment subgoals are marked [COMPLETED]), the payment is ALREADY DONE. Do NOT click Pay again. Do NOT look for more fees to pay. Set is_task_complete: true and action_type: "report".
-10. When all required subgoals OR the user's goal have been accomplished and the answer is visible in Text/Tables/URL, immediately set is_task_complete: true, action_type: "report", and write the complete factual answer/findings/summary in "reasoning".
-11. Never retry destructive actions blindly. If a click fails on a stale or missing element, re-inspect or use wait_for_element/scroll.
+10. Respect subgoal dependencies: do not mark a report/comparison subgoal done until prerequisite extraction/navigation subgoals are completed with verified evidence. Only when all required subgoals have evidence should you set is_task_complete: true and action_type: "report".
+11. Never retry destructive actions automatically. When recovering from non-destructive failures (missing/hidden/stale/duplicate elements), re-observe or pick a container-scoped locator, scroll, wait_for_element, or use ask_clarification if genuinely ambiguous.
+12. MULTI-WEBSITE & COMPARISON TASKS: Extract from the current site first using extract_page_information/extract_text/extract_table, then use action_type="navigate" with target_element="<next_https_url>" to inspect each remaining site/target before reporting.
 
 Output JSON Schema:
 {
@@ -205,10 +215,13 @@ class LLMService:
         previous_actions: list[dict[str, Any]],
         *,
         subgoals: Optional[list[Any]] = None,
+        visited_urls: Optional[list[str]] = None,
+        extracted_data: Optional[list[Any]] = None,
+        failure_context: Optional[dict[str, Any]] = None,
         model: Optional[str] = None,
     ) -> StepActionDecision:
         """
-        Decide the single next action based on current DOM observation, subgoals, and past actions.
+        Decide the single next action based on current DOM observation, subgoal dependencies, and past actions.
         """
         clean_goal = self._sanitize_prompt(goal)
         clean_request = self._sanitize_prompt(task_request)
@@ -216,17 +229,32 @@ class LLMService:
         if not self._is_live_key(self.api_key):
             return self._deterministic_next_action(clean_goal, current_page_info, previous_actions)
 
-        # Build subgoals status context with IDs
+        # Build dependency-aware subgoals status context
         subgoals_summary = ""
         if subgoals:
+            completed_ids = {
+                (sg.get("id") if isinstance(sg, dict) else getattr(sg, "id", ""))
+                for sg in subgoals
+                if (sg.get("completed") if isinstance(sg, dict) else getattr(sg, "completed", False))
+            }
             sg_lines = []
             for sg in subgoals:
                 sid = sg.get("id") if isinstance(sg, dict) else getattr(sg, "id", "")
                 desc = sg.get("description") if isinstance(sg, dict) else getattr(sg, "description", "")
                 completed = sg.get("completed") if isinstance(sg, dict) else getattr(sg, "completed", False)
                 ev = sg.get("verification_evidence") if isinstance(sg, dict) else getattr(sg, "verification_evidence", "")
-                status_str = f"[COMPLETED: {ev}]" if completed else "[PENDING]"
-                sg_lines.append(f"- {sid} ({desc}): {status_str}")
+                deps = (sg.get("dependencies") if isinstance(sg, dict) else getattr(sg, "dependencies", None)) or []
+                retries = (sg.get("retry_count") if isinstance(sg, dict) else getattr(sg, "retry_count", 0)) or 0
+                exp = sg.get("expected_output") if isinstance(sg, dict) else getattr(sg, "expected_output", None)
+                if completed:
+                    status_str = f"[COMPLETED: {ev}]"
+                else:
+                    unmet = [d for d in deps if d not in completed_ids]
+                    status_str = f"[BLOCKED BY {unmet}]" if unmet else "[READY]"
+                extra_sg = f" | retries={retries}" if retries else ""
+                if exp and not completed:
+                    extra_sg += f" | expect={str(exp)[:50]}"
+                sg_lines.append(f"- {sid} ({desc}): {status_str}{extra_sg}")
             subgoals_summary = "Subgoals Status:\n" + "\n".join(sg_lines) + "\n"
 
         # Build structured previous actions context (filter internal bookkeeping so full steps stay visible)
@@ -264,6 +292,12 @@ class LLMService:
                 extra += f" ctx='{e['parent_context'][:35]}'"
             if e.get("in_modal"):
                 extra += " [MODAL]"
+            if e.get("viewport_zone") and e.get("viewport_zone") != "main":
+                extra += f" zone={e['viewport_zone']}"
+            if e.get("in_viewport") is False:
+                extra += " [OFFSCREEN]"
+            if (e.get("duplicate_count") or 0) > 1:
+                extra += f" [DUP x{e['duplicate_count']}]"
             if e.get("disabled"):
                 extra += " [DISABLED]"
             if e.get("href") and e.get("tag") == "a":
@@ -286,11 +320,37 @@ class LLMService:
         if not text_excerpt:
             text_excerpt = "(not yet extracted — call inspect_page or extract_text first; do not scroll yet)"
 
+        visited_str = f"Visited URLs: {', '.join((visited_urls or [])[-6:])}\n" if visited_urls else ""
+        findings_str = ""
+        if extracted_data:
+            finding_snippets = []
+            for item in extracted_data[-4:]:
+                if isinstance(item, dict):
+                    src = item.get("url") or item.get("target") or item.get("type", "info")
+                    snippet_txt = (
+                        item.get("content")
+                        or (item.get("info", {}) or {}).get("text_excerpt")
+                        or json.dumps(item.get("rows") or item.get("items") or item, default=str)
+                    )
+                    finding_snippets.append(f"[{src}]: {str(snippet_txt)[:220]}")
+            if finding_snippets:
+                findings_str = "Extracted Findings So Far:\n" + "\n".join(finding_snippets) + "\n"
+
+        failure_str = ""
+        if failure_context and isinstance(failure_context, dict):
+            failure_str = (
+                f"Last Failure Recovery Context: category={failure_context.get('category', 'unknown')}, "
+                f"target={failure_context.get('target', '')}, hint={failure_context.get('hint', '')}\n"
+            )
+
         prompt = (
             f"Goal: {clean_goal}\n"
             f"Request: {clean_request}\n"
             f"URL: {current_page_info.get('url', '')} | Title: {current_page_info.get('title', '')}\n"
+            f"{visited_str}"
             f"{subgoals_summary}"
+            f"{failure_str}"
+            f"{findings_str}"
             f"{modals_str}"
             f"Elements:\n{elem_str}\n"
             f"Tables: {tables_json}\n"
@@ -320,14 +380,14 @@ class LLMService:
     # ── LLM HTTP Client with Retry (Groq API) ─────────────────────────────────
 
     async def _call_api_with_retry(
-        self, payload: dict[str, Any], retries: int = 2
+        self, payload: dict[str, Any], retries: int = 4
     ) -> dict[str, Any]:
-        """Execute async HTTP request to Groq API with backoff on 429 and 5xx."""
+        """Execute async HTTP request to Groq API with Retry-After backoff on 429 and valid model fallback."""
         url = f"{self.base_url}/chat/completions"
-        delay = 1.0
+        delay = 1.2
         provider_name = self.provider.title()
 
-        fallback_chain = list(getattr(settings, "GROQ_FALLBACK_MODELS", ["openai/gpt-oss-20b", "llama-3.3-70b-versatile", "llama-3.1-8b-instant"]))
+        fallback_chain = list(getattr(settings, "GROQ_FALLBACK_MODELS", ["openai/gpt-oss-20b", "qwen/qwen3.8-27b"]))
         tried_models = {payload.get("model")}
 
         for attempt in range(retries + 1):
@@ -338,13 +398,20 @@ class LLMService:
                 if resp.status_code == 200:
                     return resp.json()
 
-                if resp.status_code == 429 and ("Limit" in resp.text or "TPD" in resp.text or "TPM" in resp.text):
+                if resp.status_code == 429:
                     next_model = next((m for m in fallback_chain if m not in tried_models), None)
-                    if next_model:
+                    if next_model and attempt < retries:
                         logger.warning("Rate limit reached for %s; switching to fallback model %s", payload.get("model"), next_model)
                         payload["model"] = next_model
                         tried_models.add(next_model)
                         await asyncio.sleep(0.5)
+                        continue
+                    if attempt < retries:
+                        retry_hdr = resp.headers.get("retry-after")
+                        wait_s = min(4.5, float(retry_hdr)) if (retry_hdr and retry_hdr.replace(".", "", 1).isdigit()) else delay
+                        logger.warning("%s 429 rate limit on attempt %d; waiting %.1fs...", provider_name, attempt + 1, wait_s)
+                        await asyncio.sleep(wait_s)
+                        delay = min(4.5, delay * 1.8)
                         continue
 
                 if resp.status_code in {400, 404} and "model" in resp.text.lower() and attempt < retries:
@@ -355,7 +422,7 @@ class LLMService:
                         tried_models.add(next_model)
                         continue
 
-                if resp.status_code in {429, 500, 502, 503, 504} and attempt < retries:
+                if resp.status_code in {500, 502, 503, 504} and attempt < retries:
                     logger.warning(
                         "%s %d on attempt %d. Retrying in %.1fs...",
                         provider_name,
@@ -364,14 +431,14 @@ class LLMService:
                         delay,
                     )
                     await asyncio.sleep(delay)
-                    delay *= 2.0
+                    delay = min(5.0, delay * 2.0)
                     continue
 
                 raise LLMServiceError(f"{provider_name} HTTP {resp.status_code}: {resp.text[:200]}")
             except (httpx.TimeoutException, httpx.NetworkError) as exc:
                 if attempt < retries:
                     await asyncio.sleep(delay)
-                    delay *= 2.0
+                    delay = min(5.0, delay * 2.0)
                     continue
                 raise LLMServiceError(f"{provider_name} connection failed: {exc}") from exc
 
@@ -461,11 +528,29 @@ class LLMService:
         if not clean_actions:
             clean_actions = ["inspect_page", "extract_text", "verify", "report"]
 
+        parsed_subgoals: list[SubGoal] = []
+        raw_subgoals = data.get("subgoals") or []
+        if isinstance(raw_subgoals, list):
+            for idx, sg_item in enumerate(raw_subgoals[:12], 1):
+                if isinstance(sg_item, dict) and sg_item.get("description"):
+                    deps = [str(d) for d in (sg_item.get("dependencies") or []) if d]
+                    parsed_subgoals.append(SubGoal(
+                        id=str(sg_item.get("id") or f"subgoal_{idx}"),
+                        description=str(sg_item["description"]),
+                        dependencies=deps,
+                        expected_output=str(sg_item["expected_output"]) if sg_item.get("expected_output") else None,
+                        status="pending",
+                        required=bool(sg_item.get("required", True)),
+                        completed=False,
+                        retry_count=0,
+                    ))
+
         return TaskPlan(
             intent=intent,
             goal=goal,
             constraints=constraints,
             steps=steps or ["inspect_portal", "perform_task", "verify_result"],
+            subgoals=parsed_subgoals,
             actions=clean_actions,
             needs_clarification=bool(data.get("needs_clarification", False)),
             clarification_prompt=data.get("clarification_prompt"),
@@ -652,8 +737,12 @@ class LLMService:
     ) -> StepActionDecision:
         """Deterministic step reasoning based on state transitions and observed elements."""
         dispatch_types = {
-            "inspect_page", "extract_text", "click", "fill_form", "submit_form",
-            "download", "wait", "verify", "register_elective", "drop_elective",
+            "navigate", "go_back", "refresh", "inspect_page", "extract_text",
+            "extract_table", "extract_links", "extract_page_information",
+            "click", "fill", "fill_field", "fill_form", "submit_form",
+            "select_option", "scroll", "press_key", "hover",
+            "wait_for_element", "wait_for_navigation", "download", "wait",
+            "verify", "register_elective", "drop_elective",
             "pay_fee", "submit_leave_application", "report",
         }
         executed_dispatches = [
@@ -770,8 +859,8 @@ class LLMService:
                 is_irreversible=True,
             )
 
-        # After fill_form succeeds, submit via Search/Submit button or Enter
-        if executed_dispatches and executed_dispatches[-1] == "fill_form":
+        # After fill_form / fill_field / fill succeeds, submit via Search/Submit button or Enter
+        if executed_dispatches and executed_dispatches[-1] in {"fill_form", "fill_field", "fill"}:
             submit_btn = _find_elem(["search", "submit", "go", "find", "login", "sign in"])
             if submit_btn:
                 return StepActionDecision(
@@ -785,15 +874,22 @@ class LLMService:
                 reasoning="Press Enter to submit filled input.",
             )
 
-        # Default: extract text and verify
-        if "extract_text" not in executed_dispatches:
+        # Default: extract text/page info first, then produce grounded report from actual observed text/tables
+        if "extract_text" not in executed_dispatches and "extract_page_information" not in executed_dispatches:
             return StepActionDecision(
                 action_type="extract_text",
                 reasoning="Extract visible text and data tables from current section.",
             )
 
+        page_title = str(page_info.get("title") or "").strip()
+        page_url = str(page_info.get("url") or "").strip()
+        observed_snippet = str(page_info.get("text_snippet") or "").strip()[:420]
+        if observed_snippet or page_title:
+            grounded_summary = f"{page_title or page_url}: {observed_snippet}".strip(": ")
+        else:
+            grounded_summary = f"Observed page {page_url}."
         return StepActionDecision(
             action_type="report",
-            reasoning="Sufficient workflow steps executed. Ready to verify and finalize report.",
+            reasoning=grounded_summary,
             is_task_complete=True,
         )

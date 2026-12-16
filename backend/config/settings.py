@@ -26,8 +26,7 @@ class Settings:
     GROQ_MODEL: str = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
     GROQ_FALLBACK_MODELS: list[str] = [
         "openai/gpt-oss-20b",
-        "llama-3.3-70b-versatile",
-        "llama-3.1-8b-instant",
+        "qwen/qwen3.8-27b",
     ]
     GROQ_BASE_URL: str = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
 
@@ -66,6 +65,7 @@ class Settings:
     # ── Task Execution & Persistence ──────────────────────────────────────────
     MAX_STEPS: int = int(os.getenv("MAX_STEPS", "25"))
     APPROVAL_TIMEOUT_SECONDS: int = int(os.getenv("APPROVAL_TIMEOUT_SECONDS", "300"))
+    MANUAL_AUTH_TIMEOUT_SECONDS: int = int(os.getenv("MANUAL_AUTH_TIMEOUT_SECONDS", "300"))
     DATABASE_PATH: str = os.getenv(
         "DATABASE_PATH",
         str(Path(__file__).parent.parent / "data" / "tasks.db"),

@@ -19,7 +19,7 @@ from schemas.agent_schema import (
     AgentLogsResponse,
     ActionLogEntry,
 )
-from services.task_manager import TaskManager, get_run
+from services.task_manager import TaskManager, TERMINAL_STATES, get_run
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/agent", tags=["Agent"])
@@ -47,6 +47,11 @@ async def execute_agent(body: AgentExecuteRequest, background_tasks: BackgroundT
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Agent is already running for this run.",
+        )
+    if str(run.get("status") or "").lower() in TERMINAL_STATES:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Run is already finished ({run.get('status')}) and cannot be re-executed.",
         )
 
     background_tasks.add_task(_manager.execute, body.run_id)

@@ -195,6 +195,7 @@ ALLOWED_ACTION_TYPES: set[str] = {
     "verify",
     "log",
     "confirm_request",
+    "ask_clarification",
     "report",
     # Irreversible operations (allowed only under confirmation gate)
     "register_elective",

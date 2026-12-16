@@ -17,6 +17,7 @@ Credentials contract:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -25,6 +26,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncGenerator, Optional
+from urllib.parse import urljoin, urlparse
 
 from config import settings
 from services.portal_service import PortalService, PortalServiceError
@@ -50,7 +52,7 @@ def _derive_lifecycle_status(
     error: Optional[str] = None,
 ) -> str:
     """Map internal run status to canonical lifecycle state:
-    pending | running | waiting_for_approval | completed | failed | cancelled | blocked.
+    pending | running | waiting_for_approval | waiting_for_manual_auth | paused | completed | failed | cancelled | blocked.
     """
     st = (status or "pending").lower()
     if st in {"pending", "started", "initializing"}:
@@ -59,6 +61,10 @@ def _derive_lifecycle_status(
         return "running"
     if st in {"needs_approval", "waiting_for_approval"}:
         return "waiting_for_approval"
+    if st in {"waiting_manual_auth", "waiting_for_manual_auth"}:
+        return "waiting_for_manual_auth"
+    if st in {"paused", "waiting_clarification"}:
+        return "paused"
     if st in {"completed", "done"}:
         return "completed"
     if st in {"stopped", "cancelled"}:
@@ -168,11 +174,22 @@ class TaskManager:
             "current_action": None,
             "plan": None,
             "actions_history": [],
+            "failed_actions": [],
+            "recovery_actions": [],
             "events": [],
             "downloaded_files": [],
             "pending_approval": None,
+            "manual_intervention": None,
+            "paused": False,
+            "browser_resumable": True,
+            "current_subgoal_id": None,
+            "final_report": None,
             "_approval_event": asyncio.Event(),
             "_approval_decision": None,
+            "_pause_event": asyncio.Event(),
+            "_manual_auth_event": asyncio.Event(),
+            "_consumed_pause_ids": [],
+            "_pause_requested": False,
             "_stop_requested": False,
             "latest_screenshot_path": None,
             "latest_dom": {},
@@ -250,9 +267,15 @@ class TaskManager:
         )
 
         if validation["overall_status"] == "blocked":
+            web_val = validation.get("website_validation") or {}
+            prm_val = validation.get("prompt_validation") or {}
+            crd_val = validation.get("credential_validation") or {}
             reason = (
-                validation["prompt_validation"].get("reason")
-                or validation["website_validation"].get("reason")
+                (web_val.get("reason") if web_val.get("status") == "blocked" else None)
+                or (prm_val.get("reason") if prm_val.get("status") in {"blocked", "malicious"} else None)
+                or (crd_val.get("reason") if crd_val.get("status") == "blocked" else None)
+                or web_val.get("reason")
+                or prm_val.get("reason")
                 or "Security policy blocked request"
             )
             return {
@@ -268,9 +291,13 @@ class TaskManager:
         is_review_site = validation["overall_status"] == "review" and not user_approved
         review_reason = ""
         if is_review_site:
+            web_val = validation.get("website_validation") or {}
+            prm_val = validation.get("prompt_validation") or {}
             review_reason = (
-                validation["prompt_validation"].get("reason")
-                or validation["website_validation"].get("reason")
+                (prm_val.get("reason") if prm_val.get("status") == "uncertain" else None)
+                or (web_val.get("reason") if web_val.get("status") == "review" else None)
+                or web_val.get("reason")
+                or prm_val.get("reason")
                 or "Explicit user authorization required for this external website."
             )
 
@@ -368,6 +395,8 @@ class TaskManager:
             "current_action": "waiting_approval" if initial_status == "needs_approval" else "initializing",
             "plan": parsed_plan.model_dump() if parsed_plan else None,
             "actions_history": [],
+            "failed_actions": [],
+            "recovery_actions": [],
             "extracted_data": [],
             "_visited_texts": [],
             "_attempted_destructive": [],
@@ -382,8 +411,17 @@ class TaskManager:
             ],
             "downloaded_files": [],
             "pending_approval": pending_approval_info,
+            "manual_intervention": None,
+            "paused": False,
+            "browser_resumable": True,
+            "current_subgoal_id": None,
+            "final_report": None,
             "_approval_event": asyncio.Event(),
             "_approval_decision": None,
+            "_pause_event": asyncio.Event(),
+            "_manual_auth_event": asyncio.Event(),
+            "_consumed_pause_ids": [],
+            "_pause_requested": False,
             "_stop_requested": False,
             "latest_screenshot_path": None,
             "latest_dom": {},
@@ -464,6 +502,10 @@ class TaskManager:
                 except Exception:
                     pass
                 run["browser"] = None
+            _update_run(run_id, browser_resumable=False, paused=False, manual_intervention=None)
+            final_rep = self.build_detailed_report(run_id)
+            if final_rep:
+                _update_run(run_id, final_report=final_rep)
 
         return get_run(run_id) or {}
 
@@ -484,14 +526,11 @@ class TaskManager:
         _update_run(run_id, updated_at=event["timestamp"])
 
     def _initialize_subgoals(self, plan: TaskPlan, task_request: str) -> list[SubGoal]:
-        """Initialize structured milestone checklist for multi-goal tracking (Requirement 19)."""
-        if plan.subgoals:
-            return [sg if isinstance(sg, SubGoal) else SubGoal(**sg) for sg in plan.subgoals]
-
+        """Initialize structured milestone checklist for multi-goal & dependent tracking."""
         lower_req = task_request.lower()
         subgoals: list[SubGoal] = []
 
-        # Detect multiple distinct task components
+        # Detect multiple distinct strict portal task components
         has_attendance = bool(re.search(r"\b(attendance|attendance\s*percentage)\b", lower_req))
         has_electives = bool(re.search(r"\b(electives?|subject\s+choice)\b", lower_req))
         has_registration = bool(re.search(r"\b(register|enroll|opt\s+for|add\s+course)\b", lower_req)) and not re.search(r"\benrollment\s+status\b", lower_req)
@@ -508,6 +547,9 @@ class TaskManager:
             has_leave,
             has_timetable,
         ])
+
+        if plan.subgoals and domains_detected == 0:
+            return [sg if isinstance(sg, SubGoal) else SubGoal(**sg) for sg in plan.subgoals]
 
         # If 2 or more distinct domains are in the request, decompose into independent milestone subgoals
         if domains_detected >= 2:
@@ -580,55 +622,56 @@ class TaskManager:
         # Single-domain detailed subgoals
         if has_download:
             return [
-                SubGoal(id="subgoal_1", description="Navigate to examination or document section", required=True, status="pending"),
-                SubGoal(id="subgoal_2", description="Initiate file download", required=True, status="pending"),
-                SubGoal(id="subgoal_3", description="Verify nonzero file saved on disk", required=True, status="pending"),
+                SubGoal(id="subgoal_1", description="Navigate to examination or document section", expected_output="Document section opened", required=True, status="pending"),
+                SubGoal(id="subgoal_2", description="Initiate file download", dependencies=["subgoal_1"], expected_output="Download triggered", required=True, status="pending"),
+                SubGoal(id="subgoal_3", description="Verify nonzero file saved on disk", dependencies=["subgoal_2"], expected_output="Valid file on disk (> 0 bytes)", required=True, status="pending"),
             ]
         elif has_registration:
             return [
-                SubGoal(id="subgoal_1", description="Locate course registration section", required=True, status="pending"),
-                SubGoal(id="subgoal_2", description="Select requested course", required=True, status="pending"),
-                SubGoal(id="subgoal_3", description="Obtain confirmation if irreversible", required=True, status="pending"),
-                SubGoal(id="subgoal_4", description="Verify registration confirmation code appears", required=True, status="pending"),
+                SubGoal(id="subgoal_1", description="Locate course registration section", expected_output="Registration page visible", required=True, status="pending"),
+                SubGoal(id="subgoal_2", description="Select requested course", dependencies=["subgoal_1"], expected_output="Target course selected", required=True, status="pending"),
+                SubGoal(id="subgoal_3", description="Obtain confirmation if irreversible", dependencies=["subgoal_2"], expected_output="Explicit human approval", required=True, status="pending"),
+                SubGoal(id="subgoal_4", description="Verify registration confirmation code appears", dependencies=["subgoal_3"], expected_output="Enrollment confirmation code", required=True, status="pending"),
             ]
         elif has_electives:
             return [
-                SubGoal(id="subgoal_1", description="Navigate to electives section", required=True, status="pending"),
-                SubGoal(id="subgoal_2", description="Inspect available open elective courses and schedule", required=True, status="pending"),
+                SubGoal(id="subgoal_1", description="Navigate to electives section", expected_output="Electives page opened", required=True, status="pending"),
+                SubGoal(id="subgoal_2", description="Inspect available open elective courses and schedule", dependencies=["subgoal_1"], expected_output="Electives list extracted", required=True, status="pending"),
             ]
         elif has_leave:
             return [
-                SubGoal(id="subgoal_1", description="Open leave application form", required=True, status="pending"),
-                SubGoal(id="subgoal_2", description="Fill leave application details", required=True, status="pending"),
-                SubGoal(id="subgoal_3", description="Submit and verify application reference ID", required=True, status="pending"),
+                SubGoal(id="subgoal_1", description="Open leave application form", expected_output="Leave form visible", required=True, status="pending"),
+                SubGoal(id="subgoal_2", description="Fill leave application details", dependencies=["subgoal_1"], expected_output="Form fields populated", required=True, status="pending"),
+                SubGoal(id="subgoal_3", description="Submit and verify application reference ID", dependencies=["subgoal_2"], expected_output="Leave reference ID observed", required=True, status="pending"),
             ]
         elif has_attendance:
             return [
-                SubGoal(id="subgoal_1", description="Navigate to attendance section", required=True, status="pending"),
-                SubGoal(id="subgoal_2", description="Extract attendance percentage records", required=True, status="pending"),
+                SubGoal(id="subgoal_1", description="Navigate to attendance section", expected_output="Attendance section opened", required=True, status="pending"),
+                SubGoal(id="subgoal_2", description="Extract attendance percentage records", dependencies=["subgoal_1"], expected_output="Attendance records extracted", required=True, status="pending"),
             ]
         elif has_fees:
             return [
-                SubGoal(id="subgoal_1", description="Navigate to fee dues section", required=True, status="pending"),
-                SubGoal(id="subgoal_2", description="Inspect fee structure or initiate payment with confirmation", required=True, status="pending"),
+                SubGoal(id="subgoal_1", description="Navigate to fee dues section", expected_output="Fee section visible", required=True, status="pending"),
+                SubGoal(id="subgoal_2", description="Inspect fee structure or initiate payment with confirmation", dependencies=["subgoal_1"], expected_output="Fee details or receipt observed", required=True, status="pending"),
             ]
         elif has_timetable:
             return [
-                SubGoal(id="subgoal_1", description="Navigate to timetable schedule", required=True, status="pending"),
-                SubGoal(id="subgoal_2", description="Extract timetable data", required=True, status="pending"),
+                SubGoal(id="subgoal_1", description="Navigate to timetable schedule", expected_output="Timetable opened", required=True, status="pending"),
+                SubGoal(id="subgoal_2", description="Extract timetable data", dependencies=["subgoal_1"], expected_output="Timetable schedule extracted", required=True, status="pending"),
             ]
         else:
             steps = plan.steps or ["Navigate to target", "Perform operation", "Verify outcome"]
             for idx, s in enumerate(steps, 1):
-                subgoals.append(SubGoal(id=f"subgoal_{idx}", description=s, required=True, status="pending"))
+                deps = [f"subgoal_{idx - 1}"] if idx > 1 else []
+                subgoals.append(SubGoal(id=f"subgoal_{idx}", description=s, dependencies=deps, required=True, status="pending"))
             return subgoals
 
     async def _run_workflow(
         self, run_id: str, run: dict[str, Any], browser: BrowserService
     ) -> None:
         """Main execution loop: Observe → Reason → Validate → Act → Verify."""
-        step = 0
-        actions_history: list[dict[str, Any]] = []
+        step = int(run.get("step") or 0)
+        actions_history: list[dict[str, Any]] = run.setdefault("actions_history", [])
 
         def next_step(action: str, **kwargs):
             nonlocal step
@@ -644,6 +687,45 @@ class TaskManager:
         password: str = run.get("_password", "")
 
         visited_texts: list[str] = run.setdefault("_visited_texts", [])
+        visited_urls: list[str] = run.setdefault("_visited_urls", [])
+        run.setdefault("failed_actions", [])
+        run.setdefault("recovery_actions", [])
+        run.setdefault("_consumed_pause_ids", [])
+        pause_ev = run.get("_pause_event")
+        if not isinstance(pause_ev, asyncio.Event):
+            pause_ev = asyncio.Event()
+            run["_pause_event"] = pause_ev
+        if not run.get("_pause_requested"):
+            pause_ev.set()
+        if not isinstance(run.get("_manual_auth_event"), asyncio.Event):
+            run["_manual_auth_event"] = asyncio.Event()
+        _update_run(run_id, browser_resumable=True)
+
+        def _is_async_cap(obj: Any, attr: str) -> bool:
+            fn = getattr(obj, attr, None)
+            return fn is not None and (
+                inspect.iscoroutinefunction(fn)
+                or callable(fn) and type(fn).__name__ == "AsyncMock"
+            )
+
+        def _callable_accepts(fn: Any, param_name: str) -> bool:
+            if type(fn).__name__ in {"AsyncMock", "MagicMock", "Mock"}:
+                return True
+            try:
+                sig = inspect.signature(fn)
+                return param_name in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except Exception:
+                return False
+
+        requested_urls = re.findall(r"https?://[^\s,;\"')>]+", task_request)
+        requested_hosts = []
+        for u in requested_urls:
+            h = (urlparse(u).hostname or "").lower().lstrip("www.")
+            if h and h not in requested_hosts:
+                requested_hosts.append(h)
+
         attempted_destructive: set[tuple[str, str, str]] = {
             tuple(x)
             for x in run.get("_attempted_destructive", [])
@@ -826,19 +908,40 @@ class TaskManager:
                 pass
 
             if not login_ok:
-                next_step("login_failed", reason="Authentication failed: invalid credentials or login form could not be submitted", result="error")
-                self._emit_event(run_id, "error", "Authentication Failed", {"success": False, "user": "[REDACTED]"})
-                summary = "Authentication failed: invalid credentials or portal login form could not be submitted."
-                _update_run(
-                    run_id,
-                    status="failed",
-                    result_status="not_done",
-                    error=summary,
-                    result_summary=summary,
-                )
-                if _is_external_task(task_id):
-                    await self._report.submit(run_id, task_id, "not_done", summary)
-                return
+                challenge_msg = ""
+                if _is_async_cap(browser, "detect_manual_auth_challenge"):
+                    challenge_msg = await browser.detect_manual_auth_challenge() or ""
+                if challenge_msg:
+                    next_step("manual_auth_challenge", reason=challenge_msg, result="paused")
+                    auth_ok, _, cur_after, _, _ = await self._wait_for_manual_intervention(
+                        run_id,
+                        run,
+                        browser,
+                        kind="manual_auth",
+                        reason=challenge_msg,
+                        cur_url=portal_url,
+                        require_auth_check=True,
+                        next_step_cb=next_step,
+                    )
+                    if not auth_ok:
+                        return
+                    login_ok = True
+                    next_step("login_success", url=cur_after, reason="Manual authentication completed and verified")
+                    self._emit_event(run_id, "login_result", "Manual Authentication Verified", {"success": True, "url": cur_after})
+                else:
+                    next_step("login_failed", reason="Authentication failed: invalid credentials or login form could not be submitted", result="error")
+                    self._emit_event(run_id, "error", "Authentication Failed", {"success": False, "user": "[REDACTED]"})
+                    summary = "Authentication failed: invalid credentials or portal login form could not be submitted."
+                    _update_run(
+                        run_id,
+                        status="failed",
+                        result_status="not_done",
+                        error=summary,
+                        result_summary=summary,
+                    )
+                    if _is_external_task(task_id):
+                        await self._report.submit(run_id, task_id, "not_done", summary)
+                    return
             else:
                 next_step("login_success", reason="Authenticated successfully into target website")
                 self._emit_event(run_id, "login_result", "Authentication successful", {"success": True})
@@ -856,10 +959,29 @@ class TaskManager:
                 _update_run(run_id, status="stopped", result_status="stopped", result_summary="Task cancelled by user.")
                 return
 
+            if run.get("_pause_requested"):
+                resumed_ok = await self._wait_for_user_pause(run_id, run, browser, next_step_cb=next_step)
+                if not resumed_ok:
+                    return
+
             executed_actions_count += 1
             step_label = f"Step {executed_actions_count}/{MAX_STEPS}"
+            active_sg = self._select_active_subgoal(subgoals)
+            if active_sg:
+                _update_run(run_id, current_subgoal_id=active_sg.id)
 
-            # A. OBSERVE: Extract current DOM text & interactive structure
+            # A. OBSERVE: Extract current DOM text & interactive structure (with crash recovery)
+            alive_fn = getattr(browser, "is_alive", None)
+            if inspect.isfunction(alive_fn) or inspect.ismethod(alive_fn):
+                if not browser.is_alive():
+                    summary = "Browser session closed or crashed unexpectedly during task execution."
+                    next_step("browser_crashed", reason=summary, result="error")
+                    self._emit_event(run_id, "browser_crashed", "Browser Crashed / Closed", {"reason": summary})
+                    _update_run(run_id, status="failed", lifecycle_status="failed", result_status="not_done", result_summary=summary, error=summary)
+                    if _is_external_task(task_id):
+                        await self._report.submit(run_id, task_id, "not_done", summary)
+                    return
+
             if username and password and not any(k in task_request.lower() for k in ("log out", "logout", "sign out")):
                 if (await browser.is_session_expired()) or (await browser.is_logged_out()):
                     next_step("session_expired", reason="Session expired or logged out; re-authenticating")
@@ -872,15 +994,60 @@ class TaskManager:
                             await self._report.submit(run_id, task_id, "not_done", "Session expired during execution.")
                         return
 
-            page_structure = await browser.extract_page_structure()
-            page_text = await browser.get_page_text()
+            try:
+                page_structure = await browser.extract_page_structure()
+                page_text = await browser.get_page_text()
+                cur_url = page_structure.get("url") or (await browser.get_current_url())
+            except Exception as obs_exc:
+                err_low = str(obs_exc).lower()
+                if "closed" in err_low or "crashed" in err_low or "browser" in err_low:
+                    summary = f"Browser session terminated unexpectedly: {obs_exc}"
+                    next_step("browser_crashed", reason=summary, result="error")
+                    self._emit_event(run_id, "browser_crashed", "Browser Crash Detected", {"error": str(obs_exc)})
+                    _update_run(run_id, status="failed", lifecycle_status="failed", result_status="not_done", result_summary=summary, error=summary)
+                    return
+                raise
+
+            if cur_url and cur_url not in visited_urls:
+                visited_urls.append(cur_url)
             if page_text and page_text.strip():
                 snippet = page_text.strip()[:12000]
                 if not visited_texts or visited_texts[-1] != snippet:
                     visited_texts.append(snippet)
                     if len(visited_texts) > 15:
                         visited_texts.pop(0)
-            cur_url = page_structure.get("url") or (await browser.get_current_url())
+
+            # Detect CAPTCHA / MFA challenges cleanly without ever attempting bypass -> pause & allow HITL resume
+            if _is_async_cap(browser, "detect_manual_auth_challenge"):
+                challenge_msg = await browser.detect_manual_auth_challenge()
+                if challenge_msg:
+                    next_step("manual_auth_challenge", reason=challenge_msg, result="paused")
+                    resumed_ok, _, new_url, new_struct, new_text = await self._wait_for_manual_intervention(
+                        run_id,
+                        run,
+                        browser,
+                        kind="manual_auth",
+                        reason=challenge_msg,
+                        cur_url=cur_url,
+                        subgoal_id=active_sg.id if active_sg else None,
+                        require_auth_check=bool(username or "/challenge" in cur_url.lower() or "/login" in cur_url.lower()),
+                        next_step_cb=next_step,
+                    )
+                    if not resumed_ok:
+                        return
+                    if new_struct:
+                        page_structure = new_struct
+                    if new_text:
+                        page_text = new_text
+                    if new_url:
+                        cur_url = new_url
+                        if cur_url not in visited_urls:
+                            visited_urls.append(cur_url)
+                    if page_text and page_text.strip():
+                        snippet = page_text.strip()[:12000]
+                        if not visited_texts or visited_texts[-1] != snippet:
+                            visited_texts.append(snippet)
+
             cur_title = page_structure.get("title") or ""
             prev_url = run.get("current_url")
             if prev_url and cur_url != prev_url:
@@ -907,14 +1074,19 @@ class TaskManager:
                 "tables_count": page_structure.get("tables_count", 0),
             })
 
-            # B. WEBPAGE SECURITY: Inspect page content for indirect prompt injection
+            # B. WEBPAGE SECURITY: Inspect visible + hidden DOM content for indirect prompt injection
             is_browser_error_page = any(err_term in page_text.lower() for err_term in [
                 "err_name_not_resolved", "page not found", "can't be reached",
                 "server ip address could not be found", "dns_probe", "err_connection",
                 "unable to connect", "site cant be reached"
             ])
-            if page_text and len(page_text.strip()) > 20 and not is_browser_error_page:
-                security_check = self._security.check_webpage_content(page_text, task_request)
+            scan_content = (
+                await browser.get_security_scan_text()
+                if _is_async_cap(browser, "get_security_scan_text")
+                else page_text
+            )
+            if scan_content and len(scan_content.strip()) > 20 and not is_browser_error_page:
+                security_check = self._security.check_webpage_content(scan_content, task_request)
                 if not security_check.is_safe:
                     next_step(
                         "security_block",
@@ -931,15 +1103,36 @@ class TaskManager:
             # C. REASON: LLM decides next optimal action
             next_step("reasoning_step", reason=f"Determining next step for goal: {plan.goal}")
             try:
-                decision: StepActionDecision = await self._llm.decide_next_action(
-                    goal=plan.goal,
-                    task_request=task_request,
-                    current_page_info=page_structure,
-                    previous_actions=actions_history,
-                    subgoals=[sg.model_dump() for sg in subgoals],
-                )
+                decide_kwargs: dict[str, Any] = {
+                    "goal": plan.goal,
+                    "task_request": task_request,
+                    "current_page_info": page_structure,
+                    "previous_actions": actions_history,
+                    "subgoals": [sg.model_dump() for sg in subgoals],
+                }
+                if _callable_accepts(self._llm.decide_next_action, "visited_urls"):
+                    decide_kwargs["visited_urls"] = visited_urls
+                if _callable_accepts(self._llm.decide_next_action, "extracted_data"):
+                    decide_kwargs["extracted_data"] = run.get("extracted_data", [])
+                if _callable_accepts(self._llm.decide_next_action, "failure_context") and run.get("_last_failure_context"):
+                    decide_kwargs["failure_context"] = run.get("_last_failure_context")
+                decision: StepActionDecision = await self._llm.decide_next_action(**decide_kwargs)
             except Exception as exc:
                 logger.warning("Reasoning fallback due to: %s", exc)
+                run.setdefault("failed_actions", []).append({
+                    "step": step,
+                    "action": "llm_decide",
+                    "target": "",
+                    "category": "invalid_llm_output",
+                    "reason": str(exc)[:200],
+                    "subgoal_id": active_sg.id if active_sg else None,
+                    "timestamp": datetime.now(tz=timezone.utc).isoformat(),
+                })
+                _update_run(run_id, failed_actions=run["failed_actions"], _last_failure_context={
+                    "category": "invalid_llm_output",
+                    "target": "",
+                    "hint": "Previous reasoning returned invalid/malformed output; inspecting page cleanly.",
+                })
                 decision = StepActionDecision(
                     action_type="inspect_page",
                     reasoning="Inspecting page content due to reasoning error.",
@@ -1323,12 +1516,47 @@ class TaskManager:
                         approved=True,
                     )
 
-            # F. ACT: Dispatch action to browser service
+            # F. ACT: Dispatch action to browser service (or pause for human clarification)
             act_type = decision.action_type
             target = decision.target_element or ""
             val = decision.target_value or ""
 
+            if act_type == "ask_clarification":
+                clar_q = target or decision.reasoning or "Ambiguous element or instruction; please clarify."
+                next_step("clarification_requested", target=target, reason=clar_q, result="paused")
+                clar_ok, _, _, new_struct, clar_answer = await self._wait_for_manual_intervention(
+                    run_id,
+                    run,
+                    browser,
+                    kind="clarification",
+                    reason=clar_q,
+                    cur_url=cur_url,
+                    subgoal_id=decision.subgoal_id or (active_sg.id if active_sg else None),
+                    require_auth_check=False,
+                    next_step_cb=next_step,
+                )
+                if not clar_ok:
+                    return
+                if clar_answer:
+                    actions_history.append({
+                        "step": step,
+                        "action": "user_clarification",
+                        "target": target,
+                        "result": "success",
+                        "reason": f"User clarified: {clar_answer}",
+                    })
+                    run["_last_failure_context"] = None
+                continue
+
+            pre_vis_sig = None
+            if act_type in {"click", "navigate", "submit_form", "scroll", "select_option", "press_key"} and _is_async_cap(browser, "compute_visual_signature"):
+                try:
+                    pre_vis_sig = await browser.compute_visual_signature()
+                except Exception:
+                    pre_vis_sig = None
+
             run["_last_extract_summary"] = ""
+            run["_last_action_error"] = ""
             safe_hist_val = val if act_type in {"fill_form", "fill_field", "fill", "select_option", "scroll", "press_key"} else None
             next_step(f"execute_{act_type}", target=target, value=safe_hist_val, reason=decision.reasoning)
             act_success = await self._dispatch_browser_action(browser, act_type, target, val, run)
@@ -1339,33 +1567,99 @@ class TaskManager:
 
             extract_note = str(run.get("_last_extract_summary") or "").strip()
             if not act_success:
-                logger.warning("Action '%s' on '%s' failed to execute on current page", act_type, target)
+                fail_cat, fail_hint, recovery_act = self._classify_failure(
+                    act_type, target, page_structure, str(run.get("_last_action_error") or "")
+                )
+                logger.warning("Action '%s' on '%s' failed (%s) on current page", act_type, target, fail_cat)
                 avail_summary = [e.get('text') for e in page_structure.get('elements', []) if e.get('text')][:8]
                 fail_msg = (
-                    f"Element '{target}' was not found or could not be acted upon. "
-                    f"Visible elements on this page: {avail_summary}."
+                    f"[{fail_cat}] {fail_hint} Element '{target}' could not be acted upon. "
+                    f"Visible elements: {avail_summary}."
                 )
                 if is_destructive_op:
                     fail_msg += " Destructive action attempted once — do NOT auto-retry."
+
+                target_sg_id = decision.subgoal_id or (active_sg.id if active_sg else None)
+                for sg in subgoals:
+                    if sg.id == target_sg_id:
+                        sg.retry_count += 1
+
+                run.setdefault("failed_actions", []).append({
+                    "step": step,
+                    "action": act_type,
+                    "target": target,
+                    "category": fail_cat,
+                    "reason": fail_msg,
+                    "subgoal_id": target_sg_id,
+                    "timestamp": datetime.now(tz=timezone.utc).isoformat(),
+                })
+                run["_last_failure_context"] = {
+                    "category": fail_cat,
+                    "target": target,
+                    "hint": fail_hint,
+                }
+                _update_run(run_id, failed_actions=run["failed_actions"], subgoals=[sg.model_dump() for sg in subgoals])
+
                 actions_history.append({
                     "step": step,
                     "action": f"{act_type}_failed",
                     "target": target,
                     "result": "failed",
-                    "subgoal_id": decision.subgoal_id,
+                    "category": fail_cat,
+                    "subgoal_id": target_sg_id,
                     "expected_result": decision.expected_result,
                     "reason": fail_msg,
                 })
-            elif extract_note:
-                actions_history.append({
-                    "step": step,
-                    "action": f"{act_type}_extracted",
-                    "target": target,
-                    "result": "success",
-                    "subgoal_id": decision.subgoal_id,
-                    "expected_result": decision.expected_result,
-                    "reason": extract_note,
-                })
+
+                # Safe non-destructive intelligent recovery (max 2 auto-recoveries per subgoal)
+                sg_retries = next((sg.retry_count for sg in subgoals if sg.id == target_sg_id), 1)
+                if (
+                    not is_destructive_op
+                    and recovery_act in {"scroll", "wait", "inspect_page"}
+                    and sg_retries <= 2
+                    and act_type not in {"scroll", "wait", "inspect_page"}
+                ):
+                    rec_target = "down" if recovery_act == "scroll" else ""
+                    rec_ok = await self._dispatch_browser_action(browser, recovery_act, rec_target, rec_target, run)
+                    rec_entry = {
+                        "step": step,
+                        "failure_category": fail_cat,
+                        "recovery_action": recovery_act,
+                        "target": target,
+                        "success": rec_ok,
+                        "subgoal_id": target_sg_id,
+                        "timestamp": datetime.now(tz=timezone.utc).isoformat(),
+                    }
+                    run.setdefault("recovery_actions", []).append(rec_entry)
+                    _update_run(run_id, recovery_actions=run["recovery_actions"])
+                    self._emit_event(run_id, "recovery_attempted", f"Auto-Recovery ({fail_cat}): {recovery_act}", rec_entry)
+                    actions_history.append({
+                        "step": step,
+                        "action": f"recover_{recovery_act}",
+                        "target": rec_target or target,
+                        "result": "success" if rec_ok else "failed",
+                        "reason": f"Recovered after {fail_cat}: {fail_hint}",
+                    })
+            else:
+                run["_last_failure_context"] = None
+                if extract_note:
+                    actions_history.append({
+                        "step": step,
+                        "action": f"{act_type}_extracted",
+                        "target": target,
+                        "result": "success",
+                        "subgoal_id": decision.subgoal_id,
+                        "expected_result": decision.expected_result,
+                        "reason": extract_note,
+                    })
+
+            post_vis_sig = None
+            if pre_vis_sig and _is_async_cap(browser, "compute_visual_signature"):
+                try:
+                    post_vis_sig = await browser.compute_visual_signature()
+                except Exception:
+                    post_vis_sig = None
+            visual_changed = bool(pre_vis_sig and post_vis_sig and pre_vis_sig != post_vis_sig)
 
             # Updated screenshot after action
             shot = await browser.take_screenshot(name=f"{run_id}_act_{executed_actions_count}")
@@ -1384,6 +1678,10 @@ class TaskManager:
             for sg in subgoals:
                 if sg.completed:
                     continue
+                if sg.dependencies:
+                    completed_map = {s.id: s.completed for s in subgoals}
+                    if any(not completed_map.get(dep_id, False) for dep_id in sg.dependencies):
+                        continue
                 sg_d = sg.description.lower()
                 if "approval" in sg_d and (user_approved or run.get("user_approved")):
                     sg.completed = True
@@ -1414,22 +1712,61 @@ class TaskManager:
                     sg.status = "completed"
                     sg.verification_evidence = "Elective options observed"
                 elif ("navigate" in sg_d or "open" in sg_d or "visit" in sg_d) and cur_url:
-                    sg.completed = True
-                    sg.status = "completed"
-                    sg.verification_evidence = f"Page loaded ({cur_url[:60]})"
-
-            if decision.subgoal_id_completed:
-                for sg in subgoals:
-                    if sg.id == decision.subgoal_id_completed:
+                    _non_domain_exts = (".pdf", ".png", ".jpg", ".jpeg", ".gif", ".css", ".js", ".py", ".txt", ".json", ".csv")
+                    sg_hosts = [
+                        tok.lower().lstrip("www.")
+                        for tok in re.findall(r"(?:https?://)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)", sg_d)
+                        if not tok.lower().endswith(_non_domain_exts)
+                    ]
+                    visited_hosts = {(urlparse(u).hostname or "").lower().lstrip("www.") for u in visited_urls if u}
+                    if not sg_hosts or all(h in visited_hosts for h in sg_hosts):
                         sg.completed = True
                         sg.status = "completed"
-                        sg.verification_evidence = f"Action '{act_type}' completed"
+                        sg.verification_evidence = f"Page loaded ({cur_url[:60]})"
+
+            if decision.subgoal_id_completed:
+                completed_map = {s.id: s.completed for s in subgoals}
+                for sg in subgoals:
+                    if sg.id == decision.subgoal_id_completed:
+                        unmet = [d for d in (sg.dependencies or []) if not completed_map.get(d, False)]
+                        if unmet:
+                            sg.status = "blocked"
+                            self._emit_event(
+                                run_id,
+                                "subgoal_dependency_blocked",
+                                f"Subgoal {sg.id} blocked by unmet dependencies: {unmet}",
+                                {"subgoal_id": sg.id, "unmet_dependencies": unmet},
+                            )
+                            actions_history.append({
+                                "step": step,
+                                "action": "subgoal_dependency_blocked",
+                                "target": sg.id,
+                                "result": "blocked",
+                                "reason": f"Cannot complete {sg.id} until prerequisite subgoal(s) {unmet} have verified evidence.",
+                            })
+                        elif sg.required and any(tok in sg.description.lower() for tok in ("download", "pay", "register", "enroll", "leave", "attendance")) and not sg.verification_evidence:
+                            sg.status = "pending"
+                        else:
+                            sg.completed = True
+                            sg.status = "completed"
+                            sg.verification_evidence = f"Action '{act_type}' completed"
+
+            # Record new URL immediately if navigation occurred during this step
+            try:
+                post_nav_url = await browser.get_current_url()
+                if post_nav_url and post_nav_url not in visited_urls:
+                    visited_urls.append(post_nav_url)
+            except Exception:
+                pass
 
             _update_run(run_id, subgoals=[sg.model_dump() for sg in subgoals])
 
-            # Check if all required subgoals are verified complete
+            visited_hosts = {(urlparse(u).hostname or "").lower().lstrip("www.") for u in visited_urls if u}
+            unvisited_req_hosts = [h for h in requested_hosts if h not in visited_hosts]
+
+            # Check if all required subgoals AND multi-website targets are verified complete
             uncompleted_required = [sg for sg in subgoals if sg.required and not sg.completed]
-            if not uncompleted_required:
+            if not uncompleted_required and not unvisited_req_hosts:
                 logger.info("All required subgoals verified complete. Concluding task run %s.", run_id)
                 self._emit_event(
                     run_id,
@@ -1450,36 +1787,63 @@ class TaskManager:
                 "action": act_type,
                 "target": target,
                 "success": act_success,
+                "visual_changed": visual_changed,
                 "result": "success" if act_success else "failed",
                 "subgoals": [sg.model_dump() for sg in subgoals],
             })
 
-            # Multi-goal tracking: verify strict side-effect subgoals before allowing completion (Issue D)
+            # Multi-goal tracking: verify strict side-effect subgoals and multi-website targets before allowing completion
             if decision.is_task_complete or act_type in {"report"}:
+                if unvisited_req_hosts:
+                    pending_reasons = [f"Navigate to remaining requested host: {h}" for h in unvisited_req_hosts]
+                    logger.info("Task completion postponed before multi-site completion: %s", pending_reasons)
+                    self._emit_event(
+                        run_id,
+                        "subgoal_pending",
+                        f"Sites Remaining ({len(unvisited_req_hosts)} remaining)",
+                        {"pending": pending_reasons},
+                    )
+                    actions_history.append({
+                        "step": step,
+                        "action": "subgoals_pending_warning",
+                        "reason": f"Required websites not yet visited: {', '.join(unvisited_req_hosts)}. Navigate to each remaining site cleanly before reporting.",
+                    })
+                    continue
+
                 if decision.reasoning:
                     run["_final_report_text"] = decision.reasoning
-                # General non-portal informational/browsing steps without strict side effects can conclude when LLM reports done
                 strict_domains = {"download", "file", "pay", "fee", "register", "enroll", "attendance", "leave", "approval"}
+                _non_domain_exts = (".pdf", ".png", ".jpg", ".jpeg", ".gif", ".css", ".js", ".py", ".txt", ".json", ".csv")
                 for sg in subgoals:
-                    if not sg.completed and not any(k in sg.description.lower() for k in strict_domains):
+                    sg_d_low = sg.description.lower()
+                    sg_hosts = [
+                        tok.lower().lstrip("www.")
+                        for tok in re.findall(r"(?:https?://)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)", sg_d_low)
+                        if not tok.lower().endswith(_non_domain_exts)
+                    ]
+                    sg_hosts_missing = any(h not in visited_hosts for h in sg_hosts)
+                    if not sg.completed and not sg_hosts_missing and not any(k in sg_d_low for k in strict_domains):
                         sg.completed = True
                         sg.status = "completed"
                         sg.verification_evidence = decision.reasoning or "Verified by agent"
                 _update_run(run_id, subgoals=[sg.model_dump() for sg in subgoals])
 
                 uncompleted_required = [sg for sg in subgoals if sg.required and not sg.completed]
-                if uncompleted_required:
-                    logger.info("Task completion postponed: unverified subgoals remain: %s", [sg.id for sg in uncompleted_required])
+                if uncompleted_required or unvisited_req_hosts:
+                    pending_reasons = [sg.description for sg in uncompleted_required] + [
+                        f"Navigate to remaining requested host: {h}" for h in unvisited_req_hosts
+                    ]
+                    logger.info("Task completion postponed: pending targets/subgoals: %s", pending_reasons)
                     self._emit_event(
                         run_id,
                         "subgoal_pending",
-                        f"Subgoals Pending ({len(uncompleted_required)} remaining)",
-                        {"pending": [sg.description for sg in uncompleted_required]},
+                        f"Subgoals / Sites Pending ({len(pending_reasons)} remaining)",
+                        {"pending": pending_reasons},
                     )
                     actions_history.append({
                         "step": step,
                         "action": "subgoals_pending_warning",
-                        "reason": f"Required subgoals still incomplete: {', '.join(sg.description for sg in uncompleted_required)}. Do not finish yet.",
+                        "reason": f"Required targets still incomplete: {', '.join(pending_reasons)}. Do not finish yet.",
                     })
                 else:
                     is_completed = True
@@ -1501,6 +1865,7 @@ class TaskManager:
             actions_history=actions_history,
             report_text=run.get("_final_report_text", ""),
             visited_texts=visited_texts,
+            visited_urls=visited_urls,
         )
 
         try:
@@ -1534,6 +1899,8 @@ class TaskManager:
             result_status=result_status,
             result_summary=summary,
             extracted_data=run.get("extracted_data", []),
+            actions_history=actions_history,
+            visited_urls=visited_urls,
         )
 
         # Submit final report to organizer portal if applicable
@@ -1572,49 +1939,68 @@ class TaskManager:
                 await browser.wait_for_navigation(timeout_ms=2500)
                 return True
             elif action_type == "download":
-                res = await browser.download_file(target or "download")
+                dl_fn = browser.download_file
+                accepts_task_id = type(dl_fn).__name__ in {"AsyncMock", "MagicMock", "Mock"}
+                if not accepts_task_id:
+                    try:
+                        accepts_task_id = "task_id" in inspect.signature(dl_fn).parameters
+                    except Exception:
+                        accepts_task_id = False
+                if accepts_task_id:
+                    res = await dl_fn(target or "download", task_id=run["run_id"])
+                else:
+                    res = await dl_fn(target or "download")
                 if res:
                     run.setdefault("downloaded_files", []).append(res)
                     self._emit_event(run["run_id"], "download_success", f"Downloaded {res['filename']}", res)
                     return True
                 return False
             elif action_type == "navigate":
+                target_url_to_open = ""
                 if target.startswith("http://") or target.startswith("https://"):
-                    await browser.navigate(target)
+                    target_url_to_open = target
                 elif target.startswith("/"):
                     cur_u = await browser.get_current_url()
-                    from urllib.parse import urljoin
-                    full_target = urljoin(cur_u, target)
-                    await browser.navigate(full_target)
+                    target_url_to_open = urljoin(cur_u, target)
+                if target_url_to_open:
+                    url_sec = self._security._url_validator.validate(target_url_to_open)
+                    if url_sec.status == "blocked":
+                        self._emit_event(run["run_id"], "action_blocked", f"Blocked Navigation to {target_url_to_open}", {"reason": url_sec.reason})
+                        return False
+                    await browser.navigate(target_url_to_open)
                 else:
                     await browser.click_element(target)
                 await browser.wait_for_navigation(timeout_ms=2500)
                 return True
             elif action_type in {"inspect_page", "extract_text"}:
                 txt = (await browser.get_page_text()).strip()
+                cur_u = await browser.get_current_url()
                 if txt:
                     snippet = txt[:1500]
-                    run.setdefault("extracted_data", []).append({"type": "text", "content": snippet})
-                    run["_last_extract_summary"] = f"Extracted page text excerpt: {snippet[:350]}"
+                    run.setdefault("extracted_data", []).append({"type": "text", "url": cur_u, "content": snippet})
+                    run["_last_extract_summary"] = f"Extracted page text excerpt from {cur_u}: {snippet[:350]}"
                     _update_run(run["run_id"], extracted_data=run["extracted_data"])
                 return bool(txt)
             elif action_type == "extract_table":
+                cur_u = await browser.get_current_url()
                 rows = await browser.extract_table(target)
-                run.setdefault("extracted_data", []).append({"type": "table", "target": target, "rows": rows[:30]})
-                run["_last_extract_summary"] = f"Extracted {len(rows)} table row(s): {json.dumps(rows[:6], default=str)[:400]}"
+                run.setdefault("extracted_data", []).append({"type": "table", "url": cur_u, "target": target, "rows": rows[:30]})
+                run["_last_extract_summary"] = f"Extracted {len(rows)} table row(s) from {cur_u}: {json.dumps(rows[:6], default=str)[:400]}"
                 _update_run(run["run_id"], extracted_data=run["extracted_data"])
                 return len(rows) > 0
             elif action_type == "extract_links":
+                cur_u = await browser.get_current_url()
                 links = await browser.extract_links(limit=30)
-                run.setdefault("extracted_data", []).append({"type": "links", "items": links})
-                run["_last_extract_summary"] = f"Extracted {len(links)} link(s): {', '.join(l.get('text', '') for l in links[:8])}"
+                run.setdefault("extracted_data", []).append({"type": "links", "url": cur_u, "items": links})
+                run["_last_extract_summary"] = f"Extracted {len(links)} link(s) from {cur_u}: {', '.join(l.get('text', '') for l in links[:8])}"
                 _update_run(run["run_id"], extracted_data=run["extracted_data"])
                 return len(links) > 0
             elif action_type == "extract_page_information":
+                cur_u = await browser.get_current_url()
                 info = await browser.extract_page_information()
-                run.setdefault("extracted_data", []).append({"type": "page_info", "info": info})
+                run.setdefault("extracted_data", []).append({"type": "page_info", "url": cur_u, "info": info})
                 run["_last_extract_summary"] = (
-                    f"Extracted page info for '{info.get('title', '')}': "
+                    f"Extracted page info from '{cur_u}' ('{info.get('title', '')}'): "
                     f"headings={info.get('headings', [])[:5]}, tables={len(info.get('tables', []))}, "
                     f"excerpt={str(info.get('text_excerpt', ''))[:300]}"
                 )
@@ -1637,6 +2023,7 @@ class TaskManager:
                 return await browser.click_element(target or action_type.replace("_", " "))
             return True
         except Exception as exc:
+            run["_last_action_error"] = str(exc)
             logger.warning("Browser dispatch error for action '%s': %s", action_type, exc)
             return False
 
@@ -1651,6 +2038,7 @@ class TaskManager:
         actions_history: list[dict[str, Any]],
         report_text: str = "",
         visited_texts: Optional[list[str]] = None,
+        visited_urls: Optional[list[str]] = None,
         _allow_legacy_unit_stub: bool = False,
     ) -> tuple[bool, str]:
         """
@@ -1814,6 +2202,20 @@ class TaskManager:
             if not any(tok in evidence_corpus for tok in topic_tokens):
                 return False, f"Search/content verification failed: None of requested topic terms ({', '.join(topic_tokens[:4])}) appeared on observed pages."
 
+        # Multi-website grounding: when request explicitly cites multiple external URLs, confirm each host was actually visited
+        explicit_urls = re.findall(r"https?://[^\s,;\"')>]+", task_request or "")
+        if len(explicit_urls) >= 2:
+            req_hosts = []
+            for eu in explicit_urls:
+                h = (urlparse(eu).hostname or "").lower().lstrip("www.")
+                if h and h not in req_hosts:
+                    req_hosts.append(h)
+            if len(req_hosts) >= 2:
+                seen_hosts = {(urlparse(u).hostname or "").lower().lstrip("www.") for u in (visited_urls or [url]) if u}
+                missing_hosts = [h for h in req_hosts if h not in seen_hosts]
+                if missing_hosts:
+                    return False, f"Multi-website verification failed: Requested website(s) never visited: {', '.join(missing_hosts)}."
+
         has_success_action = any(h.get("result") == "success" for h in actions_history)
         has_observed_page = len(combined_raw.strip()) >= 10 or bool(title)
         if has_success_action and has_observed_page:
@@ -1844,6 +2246,46 @@ class TaskManager:
 
     def get_status(self, run_id: str) -> Optional[dict[str, Any]]:
         return get_run(run_id)
+
+    def list_history(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Return sanitized task history (live + persisted SQLite), zero credentials."""
+        seen: dict[str, dict[str, Any]] = {}
+        for persisted in _persistence.list_runs(limit=limit):
+            rid = persisted.get("run_id") or persisted.get("task_id")
+            if rid:
+                seen[rid] = dict(persisted)
+        for rid, live in _runs.items():
+            seen[rid] = dict(live)
+
+        sanitized: list[dict[str, Any]] = []
+        for rid, row in seen.items():
+            st = str(row.get("status") or "pending").lower()
+            is_live_browser = bool(row.get("browser") is not None and row.get("browser_resumable", False) and st not in TERMINAL_STATES)
+            subgoals = row.get("subgoals") or (row.get("plan", {}).get("subgoals", []) if isinstance(row.get("plan"), dict) else []) or []
+            sanitized.append({
+                "task_id": rid,
+                "run_id": rid,
+                "website_url": row.get("website_url") or row.get("portal_url") or "",
+                "instruction": row.get("task_request") or "",
+                "status": st,
+                "lifecycle_status": row.get("lifecycle_status") or _derive_lifecycle_status(st, row.get("result_summary"), row.get("error")),
+                "step": int(row.get("step") or 0),
+                "current_url": row.get("current_url") or row.get("website_url") or "",
+                "result_status": row.get("result_status"),
+                "result_summary": row.get("result_summary"),
+                "error": row.get("error"),
+                "downloaded_files": row.get("downloaded_files") or [],
+                "extracted_data": row.get("extracted_data") or [],
+                "subgoals": subgoals,
+                "failed_actions": row.get("failed_actions") or [],
+                "recovery_actions": row.get("recovery_actions") or [],
+                "browser_resumable": is_live_browser,
+                "final_report": row.get("final_report") or self.build_detailed_report(rid),
+                "started_at": row.get("started_at"),
+                "updated_at": row.get("updated_at"),
+            })
+        sanitized.sort(key=lambda r: str(r.get("updated_at") or r.get("started_at") or ""), reverse=True)
+        return sanitized[:limit]
 
     def get_logs(self, run_id: str) -> list[dict[str, Any]]:
         return read_logs(run_id)
@@ -1987,15 +2429,515 @@ class TaskManager:
             result_status="stopped",
             result_summary="Task cancelled by user.",
             pending_approval=None,
+            manual_intervention=None,
+            paused=False,
+            browser_resumable=False,
         )
-        event: Optional[asyncio.Event] = run.get("_approval_event")
-        if event and not event.is_set():
-            event.set()
+        for ev_key in ("_approval_event", "_pause_event", "_manual_auth_event"):
+            ev: Optional[asyncio.Event] = run.get(ev_key)
+            if isinstance(ev, asyncio.Event) and not ev.is_set():
+                ev.set()
 
         self._emit_event(run_id, "stopped", "Task Stopped", {"reason": "User clicked stop"})
         log_action(run_id, run.get("step", 0) + 1, "task_stopped_by_user")
 
         return {"success": True, "message": f"Task '{run_id}' stopped.", "run_id": run_id}
+
+    # ── Phase 1 & 3 Helpers: Planning, Recovery, Pause/Resume & Reports ───────
+
+    @staticmethod
+    def _select_active_subgoal(subgoals: list[SubGoal]) -> Optional[SubGoal]:
+        """Return first uncompleted required subgoal whose dependencies are all completed."""
+        completed_ids = {sg.id for sg in subgoals if sg.completed}
+        for sg in subgoals:
+            if sg.completed:
+                continue
+            deps = sg.dependencies or []
+            if all(d in completed_ids for d in deps):
+                return sg
+        for sg in subgoals:
+            if not sg.completed:
+                return sg
+        return None
+
+    @staticmethod
+    def _classify_failure(
+        act_type: str,
+        target: str,
+        page_structure: dict[str, Any],
+        exc_or_msg: str = "",
+    ) -> tuple[str, str, Optional[str]]:
+        """Classify failure mode deterministically and recommend a safe non-destructive recovery."""
+        err_low = (exc_or_msg or "").lower()
+        t_low = (target or "").strip().lower()
+        elements = page_structure.get("elements", []) or []
+        text_low = (page_structure.get("text_snippet") or "").lower()
+
+        if "timeout" in err_low or (act_type == "navigate" and err_low):
+            return ("navigation_timeout", "Page timed out or loaded slowly; waiting and re-observing DOM.", "wait")
+        if "partial" in err_low or not elements:
+            return ("partial_page_load", "Page DOM appears partially loaded; waiting before re-observing.", "wait")
+        if any(k in t_low for k in ("search", "query", "q")) or "search" in act_type.lower():
+            if any(tok in text_low for tok in ("no results", "nothing found", "0 results", "did not match any")):
+                return ("empty_search_results", "Search query produced no results; refine keywords or inspect links.", None)
+
+        matches = []
+        for el in elements:
+            el_texts = " ".join([
+                str(el.get("text") or ""),
+                str(el.get("label") or ""),
+                str(el.get("aria_label") or ""),
+                str(el.get("placeholder") or ""),
+                str(el.get("name") or ""),
+            ]).lower()
+            if t_low and (el.get("id", "").lower() == t_low or t_low in el_texts):
+                matches.append(el)
+
+        if len(matches) > 1 or any((m.get("duplicate_count") or 0) > 1 for m in matches):
+            return ("duplicate_element", f"Multiple interactive controls match '{target}'; specify container context.", "inspect_page")
+        if any(m.get("in_viewport") is False for m in matches):
+            return ("element_hidden", f"Element '{target}' is offscreen or outside current viewport; scrolling down.", "scroll")
+        if re.match(r"^elem_\d+$", t_low):
+            return ("layout_changed", f"Element ID '{target}' became stale after DOM change; re-observing DOM.", "inspect_page")
+        return ("element_missing", f"Target '{target}' not found in visible DOM; scrolling and re-observing.", "scroll")
+
+    async def _wait_for_user_pause(
+        self,
+        run_id: str,
+        run: dict[str, Any],
+        browser: BrowserService,
+        next_step_cb: Any = None,
+    ) -> bool:
+        """Pause smoothly between steps when the user clicks Pause, keeping Chromium open."""
+        pause_req_id = str(uuid.uuid4())
+        pause_ev: asyncio.Event = run.setdefault("_pause_event", asyncio.Event())
+        pause_ev.clear()
+        timeout_sec = max(5, int(getattr(settings, "MANUAL_AUTH_TIMEOUT_SECONDS", 300)))
+        cur_url = run.get("current_url", "")
+        mi = {
+            "pause_request_id": pause_req_id,
+            "type": "user_pause",
+            "reason": "Task paused by user request.",
+            "url": cur_url,
+            "subgoal_id": run.get("current_subgoal_id"),
+            "timeout_seconds": timeout_sec,
+            "created_at": datetime.now(tz=timezone.utc).isoformat(),
+        }
+        _update_run(
+            run_id,
+            status="paused",
+            lifecycle_status="paused",
+            paused=True,
+            manual_intervention=mi,
+            current_action="paused",
+            browser_resumable=True,
+        )
+        self._emit_event(run_id, "task_paused", "Task Paused by User", {"pause_request_id": pause_req_id, "url": cur_url})
+        try:
+            await asyncio.wait_for(pause_ev.wait(), timeout=timeout_sec)
+        except asyncio.TimeoutError:
+            summary = f"Paused task timed out after {timeout_sec}s without resuming."
+            _update_run(run_id, paused=False, manual_intervention=None, status="failed", lifecycle_status="failed", result_status="not_done", result_summary=summary, error=summary)
+            self._emit_event(run_id, "manual_intervention_timeout", "Pause Timed Out", {"reason": summary})
+            return False
+
+        if run.get("_stop_requested"):
+            return False
+
+        run["_pause_requested"] = False
+        _update_run(run_id, status="running", lifecycle_status="running", paused=False, manual_intervention=None, current_action="resumed")
+        if next_step_cb:
+            next_step_cb("task_resumed", reason="User resumed task from pause", result="success")
+        self._emit_event(run_id, "task_resumed", "Task Resumed", {"url": cur_url})
+        return True
+
+    async def _wait_for_manual_intervention(
+        self,
+        run_id: str,
+        run: dict[str, Any],
+        browser: BrowserService,
+        *,
+        kind: str,
+        reason: str,
+        cur_url: str,
+        subgoal_id: Optional[str] = None,
+        require_auth_check: bool = False,
+        next_step_cb: Any = None,
+    ) -> tuple[bool, str, str, Optional[dict[str, Any]], str]:
+        """Pause preserving browser context for CAPTCHA/MFA/manual login or ambiguity clarification."""
+        task_id = run.get("task_id", "")
+        timeout_sec = max(1, int(getattr(settings, "MANUAL_AUTH_TIMEOUT_SECONDS", 300)))
+        max_attempts = 3 if kind == "manual_auth" else 1
+        current_reason = reason
+
+        for attempt in range(1, max_attempts + 1):
+            pause_req_id = str(uuid.uuid4())
+            ev: asyncio.Event = run.setdefault("_manual_auth_event", asyncio.Event())
+            ev.clear()
+            try:
+                shot = await browser.take_screenshot(name=f"{run_id}_pause_{attempt}")
+                if shot:
+                    _update_run(run_id, latest_screenshot_path=shot)
+            except Exception:
+                pass
+
+            mi = {
+                "pause_request_id": pause_req_id,
+                "type": kind,
+                "reason": current_reason,
+                "url": cur_url,
+                "subgoal_id": subgoal_id,
+                "attempt": attempt,
+                "timeout_seconds": timeout_sec,
+                "created_at": datetime.now(tz=timezone.utc).isoformat(),
+            }
+            next_status = "waiting_clarification" if kind == "clarification" else "waiting_manual_auth"
+            next_lifecycle = "paused" if kind == "clarification" else "waiting_for_manual_auth"
+            _update_run(
+                run_id,
+                status=next_status,
+                lifecycle_status=next_lifecycle,
+                paused=True,
+                manual_intervention=mi,
+                browser_resumable=True,
+                current_action=next_status,
+            )
+            ev_type = "clarification_required" if kind == "clarification" else "manual_intervention_required"
+            ev_title = "User Clarification Required" if kind == "clarification" else "Manual Verification / CAPTCHA Required"
+            self._emit_event(run_id, ev_type, ev_title, {
+                "pause_request_id": pause_req_id,
+                "type": kind,
+                "reason": current_reason,
+                "url": cur_url,
+                "subgoal_id": subgoal_id,
+                "timeout_seconds": timeout_sec,
+            })
+
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=timeout_sec)
+            except asyncio.TimeoutError:
+                summary = f"Manual intervention ({kind}) timed out after {timeout_sec}s: {current_reason}"
+                consumed = run.setdefault("_consumed_pause_ids", [])
+                if pause_req_id not in consumed:
+                    consumed.append(pause_req_id)
+                _update_run(
+                    run_id,
+                    paused=False,
+                    manual_intervention=None,
+                    status="failed",
+                    lifecycle_status="blocked" if kind == "manual_auth" else "failed",
+                    result_status="not_done",
+                    result_summary=summary,
+                    error=summary,
+                )
+                self._emit_event(run_id, "manual_intervention_timeout", "Manual Verification Timed Out", {"reason": summary})
+                if task_id and not str(task_id).startswith(("cp_", "jv_")):
+                    await self._report.submit(run_id, task_id, "not_done", summary)
+                return (False, "timeout", cur_url, None, "")
+
+            if run.get("_stop_requested"):
+                _update_run(
+                    run_id,
+                    paused=False,
+                    manual_intervention=None,
+                    status="stopped",
+                    lifecycle_status="cancelled",
+                    result_status="stopped",
+                    result_summary="Task cancelled during manual intervention.",
+                )
+                return (False, "stopped", cur_url, None, "")
+
+            # Re-observe current live browser page after Resume (never assume Resume means success!)
+            clar_answer = str(run.pop("_clarification_response", "") or "").strip()
+            try:
+                new_struct = await browser.extract_page_structure()
+                new_text = await browser.get_page_text()
+                new_url = new_struct.get("url") or (await browser.get_current_url())
+            except Exception as exc:
+                summary = f"Browser inspection after manual resume failed: {exc}"
+                _update_run(run_id, paused=False, manual_intervention=None, status="failed", lifecycle_status="failed", result_status="not_done", result_summary=summary, error=summary)
+                return (False, "browser_error", cur_url, None, "")
+
+            if kind == "manual_auth":
+                still_challenge = ""
+                fn_ch = getattr(browser, "detect_manual_auth_challenge", None)
+                if fn_ch is not None:
+                    res = fn_ch()
+                    still_challenge = (await res) if inspect.iscoroutine(res) else (res or "")
+                still_logged_out = False
+                if require_auth_check:
+                    fn_lo = getattr(browser, "is_logged_out", None)
+                    if fn_lo is not None:
+                        res_lo = fn_lo()
+                        still_logged_out = bool((await res_lo) if inspect.iscoroutine(res_lo) else res_lo)
+
+                if still_challenge or still_logged_out:
+                    current_reason = still_challenge or "Authentication still incomplete after Resume; please finish login/verification in the visible Chromium window."
+                    self._emit_event(run_id, "manual_intervention_incomplete", "Authentication Not Yet Complete", {
+                        "attempt": attempt,
+                        "reason": current_reason,
+                        "url": new_url,
+                    })
+                    if attempt < max_attempts:
+                        continue
+                    summary = f"Manual authentication failed verification after {max_attempts} resume attempt(s): {current_reason}"
+                    _update_run(
+                        run_id,
+                        paused=False,
+                        manual_intervention=None,
+                        status="failed",
+                        lifecycle_status="blocked",
+                        result_status="not_done",
+                        result_summary=summary,
+                        error=summary,
+                    )
+                    if task_id and not str(task_id).startswith(("cp_", "jv_")):
+                        await self._report.submit(run_id, task_id, "not_done", summary)
+                    return (False, "unverified", new_url, new_struct, new_text)
+
+            rec_entry = {
+                "step": run.get("step", 0),
+                "failure_category": kind,
+                "recovery_action": "human_resume_verified",
+                "target": new_url,
+                "success": True,
+                "subgoal_id": subgoal_id,
+                "timestamp": datetime.now(tz=timezone.utc).isoformat(),
+            }
+            run.setdefault("recovery_actions", []).append(rec_entry)
+            _update_run(
+                run_id,
+                paused=False,
+                manual_intervention=None,
+                status="running",
+                lifecycle_status="running",
+                latest_dom=new_struct,
+                current_url=new_url,
+                current_title=new_struct.get("title", ""),
+                current_action="resuming",
+                recovery_actions=run["recovery_actions"],
+            )
+            if next_step_cb:
+                next_step_cb("manual_intervention_resumed", url=new_url, reason=f"Verified {kind} completion on resume", result="success")
+            self._emit_event(run_id, "manual_intervention_resumed", "Verification Confirmed — Resuming", {
+                "type": kind,
+                "url": new_url,
+                "subgoal_id": subgoal_id,
+            })
+            return (True, "verified", new_url, new_struct, clar_answer if kind == "clarification" else new_text)
+
+        return (False, "unverified", cur_url, None, "")
+
+    def pause_task(self, run_id: str) -> dict[str, Any]:
+        """Request clean step-boundary pause on an active running task."""
+        run = get_run(run_id)
+        if not run:
+            return {"success": False, "status_code": 404, "message": f"Run '{run_id}' not found."}
+        status_low = str(run.get("status") or "").lower()
+        if status_low in TERMINAL_STATES:
+            return {"success": False, "status_code": 409, "message": f"Run '{run_id}' is already terminal ({status_low})."}
+        if status_low in {"paused", "waiting_manual_auth", "waiting_clarification", "needs_approval"}:
+            return {"success": True, "message": f"Run '{run_id}' is already paused ({status_low}).", "run_id": run_id}
+        run["_pause_requested"] = True
+        _update_run(run_id, paused=True, current_action="pausing")
+        log_action(run_id, run.get("step", 0) + 1, "pause_requested")
+        return {"success": True, "message": f"Pause requested for task '{run_id}'. Will pause cleanly after current action.", "run_id": run_id}
+
+    def resume_task(
+        self,
+        run_id: str,
+        pause_request_id: Optional[str] = None,
+        clarification_response: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Resume a task paused for manual auth, clarification, or user pause (rejecting duplicates)."""
+        run = get_run(run_id)
+        if not run:
+            return {"success": False, "status_code": 404, "message": f"Run '{run_id}' not found."}
+        status_low = str(run.get("status") or "").lower()
+        if status_low in TERMINAL_STATES:
+            return {"success": False, "status_code": 409, "message": f"Run '{run_id}' is terminal ({status_low}) and cannot resume."}
+
+        consumed = run.setdefault("_consumed_pause_ids", [])
+        if pause_request_id and pause_request_id in consumed:
+            return {"success": False, "status_code": 409, "message": f"Duplicate or already-consumed resume request '{pause_request_id}' rejected."}
+
+        mi = run.get("manual_intervention")
+        is_paused = bool(run.get("paused") or run.get("_pause_requested") or status_low in {"paused", "waiting_manual_auth", "waiting_clarification"})
+        if not mi and not is_paused:
+            return {"success": False, "status_code": 400, "message": f"Run '{run_id}' is not paused or awaiting manual verification."}
+
+        if mi and pause_request_id and mi.get("pause_request_id") and pause_request_id != mi["pause_request_id"]:
+            return {"success": False, "status_code": 409, "message": "Stale or mismatched pause_request_id."}
+
+        active_pid = (mi or {}).get("pause_request_id") or pause_request_id
+        if active_pid and active_pid not in consumed:
+            consumed.append(active_pid)
+        if clarification_response is not None:
+            run["_clarification_response"] = clarification_response
+        run["manual_intervention"] = None
+        run["paused"] = False
+        run["_pause_requested"] = False
+
+        if mi and mi.get("type") in {"manual_auth", "clarification"}:
+            ev = run.get("_manual_auth_event")
+            if isinstance(ev, asyncio.Event):
+                ev.set()
+        else:
+            ev = run.get("_pause_event")
+            if isinstance(ev, asyncio.Event):
+                ev.set()
+
+        log_action(run_id, run.get("step", 0) + 1, "task_resume_requested", reason=active_pid or "manual_resume")
+        return {
+            "success": True,
+            "message": f"Resume accepted for '{run_id}'. Re-observing page and verifying state before continuing.",
+            "run_id": run_id,
+            "pause_request_id": active_pid,
+        }
+
+    async def retry_safe_task(self, source_run_id: str) -> dict[str, Any]:
+        """Start a fresh safe re-run from an existing non-running run without reusing secrets or bypassing approvals."""
+        src = get_run(source_run_id)
+        if not src:
+            return {"success": False, "status_code": 404, "message": f"Source task '{source_run_id}' not found."}
+        if str(src.get("status") or "").lower() in {"running", "needs_approval", "waiting_manual_auth", "paused"}:
+            return {"success": False, "status_code": 409, "message": "Cannot retry a task that is still active or paused."}
+
+        website_url = str(src.get("website_url") or src.get("portal_url") or "").strip()
+        instruction = str(src.get("task_request") or "").strip()
+        if not website_url or not instruction:
+            return {"success": False, "status_code": 400, "message": "Source task lacks website URL or instruction."}
+
+        # Never copy credentials and never auto-approve consequential tasks
+        session = await self.create_automation_session(
+            website_url=website_url,
+            instruction=instruction,
+            username="",
+            password="",
+            user_approved=False,
+        )
+        return {"success": True, **session}
+
+    def build_detailed_report(self, run_id: str) -> Optional[dict[str, Any]]:
+        """Compile truthful structured execution report from verified run state (no fabricated facts)."""
+        run = get_run(run_id)
+        if not run:
+            return None
+
+        plan_dict = run.get("plan") or {}
+        subgoals = run.get("subgoals") or (plan_dict.get("subgoals") if isinstance(plan_dict, dict) else []) or []
+        subgoals_completed = [sg for sg in subgoals if isinstance(sg, dict) and sg.get("completed")]
+        subgoals_pending = [sg for sg in subgoals if isinstance(sg, dict) and not sg.get("completed")]
+
+        visited = list(run.get("visited_urls") or run.get("_visited_urls") or [])
+        if not visited and run.get("current_url"):
+            visited = [run["current_url"]]
+
+        raw_actions = run.get("actions_history") or read_logs(run_id) or []
+        safe_actions = []
+        for a in raw_actions:
+            if not isinstance(a, dict):
+                continue
+            act_name = str(a.get("action") or "")
+            if act_name.startswith(("reasoning_step", "action_decided")):
+                continue
+            item = {
+                "step": a.get("step"),
+                "action": act_name,
+                "target": a.get("target") or a.get("url") or "",
+                "result": a.get("result") or "",
+                "reason": a.get("reason") or "",
+            }
+            if a.get("value") not in (None, "") and act_name not in {"browser_login", "login_attempt"}:
+                item["value"] = a.get("value")
+            safe_actions.append(item)
+
+        evidence_list = [
+            f"{sg.get('id', '')}: {sg.get('verification_evidence')}"
+            for sg in subgoals_completed
+            if sg.get("verification_evidence")
+        ]
+        if run.get("result_summary"):
+            evidence_list.append(str(run["result_summary"]))
+
+        limitations: list[str] = []
+        if run.get("error"):
+            limitations.append(str(run["error"]))
+        for sg in subgoals_pending:
+            limitations.append(f"Uncompleted subgoal ({sg.get('id', '')}): {sg.get('description', '')}")
+        if str(run.get("status") or "").lower() not in {"completed", "done"} and not limitations:
+            limitations.append(f"Task terminated with status '{run.get('status')}'.")
+
+        return {
+            "run_id": run_id,
+            "instruction": run.get("task_request", ""),
+            "status": run.get("status", ""),
+            "lifecycle_status": run.get("lifecycle_status", ""),
+            "summary": run.get("result_summary") or "",
+            "websites_visited": visited,
+            "actions_performed": safe_actions,
+            "information_extracted": run.get("extracted_data", []),
+            "subgoals_completed": subgoals_completed,
+            "subgoals_pending": subgoals_pending,
+            "files_downloaded": run.get("downloaded_files", []),
+            "verification_evidence": evidence_list,
+            "failed_actions": run.get("failed_actions", []),
+            "recovery_actions": run.get("recovery_actions", []),
+            "limitations": limitations,
+            "generated_at": datetime.now(tz=timezone.utc).isoformat(),
+        }
+
+    @staticmethod
+    def render_report_markdown(report: dict[str, Any]) -> str:
+        """Render a structured JARVIS task report dict as clean Markdown."""
+        lines = [
+            f"# JARVIS Execution Report — `{report.get('run_id', '')}`",
+            "",
+            f"- **Status:** {report.get('lifecycle_status') or report.get('status')}",
+            f"- **Generated At:** {report.get('generated_at', '')}",
+            f"- **Original Instruction:** {report.get('instruction', '')}",
+            "",
+            "## Summary",
+            report.get("summary") or "_No summary recorded._",
+            "",
+            "## Websites Visited",
+        ]
+        sites = report.get("websites_visited") or []
+        lines.extend([f"- {u}" for u in sites] if sites else ["- None"])
+        lines.extend(["", "## Subgoals Completed"])
+        sgs = report.get("subgoals_completed") or []
+        lines.extend([
+            f"- **{sg.get('id')}**: {sg.get('description')} — _Evidence:_ {sg.get('verification_evidence') or 'verified'}"
+            for sg in sgs
+        ] if sgs else ["- None"])
+        lines.extend(["", "## Information Extracted"])
+        exts = report.get("information_extracted") or []
+        if exts:
+            for item in exts[:10]:
+                lines.append(f"- `{item.get('type', 'info')}` ({item.get('url', '')}): {str(item.get('content') or item.get('info') or item.get('rows') or '')[:350]}")
+        else:
+            lines.append("- None")
+        lines.extend(["", "## Files Downloaded"])
+        files = report.get("files_downloaded") or []
+        lines.extend([f"- `{f.get('filename')}` ({f.get('size_bytes', 0)} bytes)" for f in files] if files else ["- None"])
+        lines.extend(["", "## Failed & Recovery Actions"])
+        fails = report.get("failed_actions") or []
+        recs = report.get("recovery_actions") or []
+        if fails:
+            for fl in fails:
+                lines.append(f"- Failure [{fl.get('category', 'error')}] on `{fl.get('action')}` (`{fl.get('target', '')}`): {fl.get('reason', '')}")
+        if recs:
+            for rc in recs:
+                lines.append(f"- Recovery `{rc.get('recovery_action')}` after `{rc.get('failure_category')}` -> success={rc.get('success')}")
+        if not fails and not recs:
+            lines.append("- None")
+        lines.extend(["", "## Verification Evidence"])
+        evs = report.get("verification_evidence") or []
+        lines.extend([f"- {e}" for e in evs] if evs else ["- None"])
+        lines.extend(["", "## Limitations"])
+        lims = report.get("limitations") or []
+        lines.extend([f"- {l}" for l in lims] if lims else ["- None reported."])
+        return "\n".join(lines) + "\n"
 
     async def manual_user_action(
         self,

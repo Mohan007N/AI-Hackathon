@@ -4,16 +4,16 @@ import {
   Activity, AlertCircle, AlertOctagon, AlertTriangle, ArrowRight, ArrowUpRight,
   Bot, Check, CheckCircle2, ChevronRight, Clock3, Code, Copy, Download, ExternalLink,
   Eye, EyeOff, FileText, Globe2, History, Info, LayoutDashboard, Layers, Link2,
-  ListChecks, LoaderCircle, LockKeyhole, LogOut, Menu, Monitor, MousePointerClick,
-  Play, Plus, RefreshCw, Search, Send, ShieldAlert, ShieldCheck, Sparkles, Square,
-  Table, Terminal, Trash2, User, UserPlus, X, Zap
+  ListChecks, LoaderCircle, LockKeyhole, LogOut, Menu, MessageSquare, Monitor, MousePointerClick,
+  Pause, Play, Plus, RefreshCw, RotateCcw, Search, Send, Settings, ShieldAlert, ShieldCheck,
+  Sparkles, Square, Table, Terminal, Trash2, User, UserPlus, X, Zap
 } from 'lucide-react'
 
 const API_BASE = (
   import.meta.env.VITE_AUTOMATION_API_URL ||
   import.meta.env.VITE_API_BASE_URL ||
   import.meta.env.VITE_BACKEND_URL ||
-  ''
+  (typeof window !== 'undefined' && ['localhost', '127.0.0.1'].includes(window.location.hostname) ? 'http://localhost:8000' : '')
 ).trim().replace(/\/$/, '')
 const USERS_KEY = 'jarvis-demo-users-v2'
 const SESSION_KEY = 'jarvis-demo-session-v2'
@@ -161,6 +161,12 @@ function StatusPill({ status }) {
   } else if (['needs_approval', 'needs approval', 'waiting_for_approval', 'waiting for approval'].includes(normalized)) {
     kind = 'warning'
     label = 'Waiting for approval'
+  } else if (['waiting_manual_auth', 'waiting_for_manual_auth'].includes(normalized)) {
+    kind = 'warning'
+    label = 'Manual verification needed'
+  } else if (['paused', 'waiting_clarification'].includes(normalized)) {
+    kind = 'warning'
+    label = normalized === 'waiting_clarification' ? 'Clarification needed' : 'Paused'
   } else if (['pending', 'started', 'initializing'].includes(normalized)) {
     kind = 'info'
     label = 'Pending'
@@ -277,11 +283,13 @@ function CredentialModal({ open, onClose, onSave }) {
 // 4-PANE LIVE AGENT WORKSPACE (Issue 1, Issue 6, Issue 7)
 // ═════════════════════════════════════════════════════════════════════════════
 
-function AgentWorkspace({ task, onStop, onApprovalDecision, onNewTask, onViewRecords }) {
+function AgentWorkspace({ task, maxSteps = 25, onStop, onPause, onResume, onRetry, onOpenReport, onApprovalDecision, onTaskPatch, onNewTask, onViewRecords }) {
   const [screenshotTimestamp, setScreenshotTimestamp] = useState(Date.now())
   const [screenshotError, setScreenshotError] = useState(false)
   const [approvalSubmitting, setApprovalSubmitting] = useState(false)
   const [stopSubmitting, setStopSubmitting] = useState(false)
+  const [pauseBusy, setPauseBusy] = useState(false)
+  const [clarificationText, setClarificationText] = useState('')
   const [centerView, setCenterView] = useState('screenshot') // 'screenshot' | 'dom' | 'html'
   const [domTab, setDomTab] = useState('buttons') // 'buttons' | 'links' | 'inputs' | 'tables' | 'text'
   const [actionBusy, setActionBusy] = useState(false)
@@ -305,7 +313,7 @@ function AgentWorkspace({ task, onStop, onApprovalDecision, onNewTask, onViewRec
 
   // Auto-retry screenshot when temporary error occurs while agent is running
   useEffect(() => {
-    if (screenshotError && !['completed', 'failed', 'stopped', 'not_done'].includes(task?.status)) {
+    if (screenshotError && !['completed', 'failed', 'stopped', 'not_done', 'cancelled', 'blocked', 'invalid'].includes(task?.status)) {
       const timer = setTimeout(() => {
         setScreenshotError(false)
         setScreenshotTimestamp(Date.now())
@@ -317,7 +325,25 @@ function AgentWorkspace({ task, onStop, onApprovalDecision, onNewTask, onViewRec
   const screenshotUrl = `${API_BASE}/api/automation/${task.id}/screenshot?t=${screenshotTimestamp}`
   const htmlUrl = `${API_BASE}/api/automation/${task.id}/html`
   const isPendingApproval = Boolean(task?.pending_approval) && ['needs_approval', 'waiting_for_approval'].includes(task.status)
+  const isPausedState = Boolean(task?.paused || task?.manual_intervention || ['paused', 'waiting_manual_auth', 'waiting_for_manual_auth', 'waiting_clarification'].includes(task.status))
   const isFinished = ['completed', 'failed', 'stopped', 'not_done', 'cancelled', 'blocked', 'invalid'].includes(task.status)
+
+  const handlePauseClick = async () => {
+    if (!onPause) return
+    setPauseBusy(true)
+    try { await onPause() } finally { setPauseBusy(false) }
+  }
+
+  const handleResumeClick = async () => {
+    if (!onResume) return
+    setPauseBusy(true)
+    try {
+      await onResume(task?.manual_intervention?.pause_request_id, clarificationText)
+      setClarificationText('')
+    } finally {
+      setPauseBusy(false)
+    }
+  }
 
   const handleApprove = async () => {
     setApprovalSubmitting(true)
@@ -358,6 +384,13 @@ function AgentWorkspace({ task, onStop, onApprovalDecision, onNewTask, onViewRec
       })
       if (res.data?.success) {
         setActionNotice({ type: 'success', text: `Action "${action_type}" executed on ${target}` })
+        if (onTaskPatch) {
+          onTaskPatch({
+            latest_dom: res.data.latest_dom || task.latest_dom,
+            current_url: res.data.current_url || task.current_url,
+            current_title: res.data.current_title || task.current_title,
+          })
+        }
         setScreenshotTimestamp(Date.now())
       } else {
         setActionNotice({ type: 'error', text: res.data?.error || 'Action failed' })
@@ -438,6 +471,28 @@ function AgentWorkspace({ task, onStop, onApprovalDecision, onNewTask, onViewRec
         </div>
 
         <div className="workspace-actions">
+          {!isFinished && !isPausedState && onPause && (
+            <button
+              className="button secondary small"
+              onClick={handlePauseClick}
+              disabled={pauseBusy}
+              title="Pause agent cleanly at next step without closing browser"
+            >
+              {pauseBusy ? <LoaderCircle size={14} className="spin" /> : <Pause size={14} />}
+              Pause
+            </button>
+          )}
+          {!isFinished && isPausedState && onResume && (
+            <button
+              className="button primary small"
+              onClick={handleResumeClick}
+              disabled={pauseBusy}
+              title="Verify browser state and resume execution"
+            >
+              {pauseBusy ? <LoaderCircle size={14} className="spin" /> : <Play size={14} />}
+              Resume
+            </button>
+          )}
           {!isFinished && (
             <button
               className="button danger-ghost"
@@ -446,12 +501,23 @@ function AgentWorkspace({ task, onStop, onApprovalDecision, onNewTask, onViewRec
               title="Stop Playwright agent and clean up browser"
             >
               {stopSubmitting ? <LoaderCircle size={15} className="spin" /> : <Square size={14} />}
-              Stop Agent
+              Cancel Task
             </button>
           )}
-          <button className="button secondary small" onClick={onViewRecords}>
-            <FileText size={14} /> Records
-          </button>
+          {isFinished && onRetry && (
+            <button
+              className="button secondary small"
+              onClick={() => onRetry(task.id)}
+              title="Start a safe fresh retry run"
+            >
+              <RotateCcw size={14} /> Retry Safe Task
+            </button>
+          )}
+          {onOpenReport && (
+            <button className="button secondary small" onClick={() => onOpenReport(task.id)}>
+              <FileText size={14} /> View Report
+            </button>
+          )}
           <button className="button primary small" onClick={onNewTask}>
             <Plus size={14} /> New Task
           </button>
@@ -483,9 +549,37 @@ function AgentWorkspace({ task, onStop, onApprovalDecision, onNewTask, onViewRec
             <div className="ws-meta-row">
               <span className="ws-label">STEP PROGRESS</span>
               <span className="ws-step-indicator">
-                Step <strong>{task.step || 1}</strong> of 25
+                Step <strong>{task.step || 1}</strong> of {maxSteps}
               </span>
             </div>
+            {task.current_subgoal && (
+              <div className="ws-meta-row">
+                <span className="ws-label">ACTIVE SUBGOAL</span>
+                <span style={{ fontSize: '12px', fontWeight: 600, color: '#0f172a' }}>
+                  {task.current_subgoal.description}
+                </span>
+              </div>
+            )}
+            {(task.subgoals || []).length > 0 && (
+              <div className="subgoal-list">
+                {task.subgoals.map((sg, idx) => (
+                  <div key={sg.id || idx} className={`subgoal-row ${sg.completed ? 'completed' : sg.status === 'blocked' ? 'blocked' : ''}`}>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontWeight: 600, color: '#0f172a' }}>{sg.id}: {sg.description}</div>
+                      {sg.verification_evidence && (
+                        <small style={{ color: '#15803d', display: 'block', marginTop: '2px' }}>{sg.verification_evidence}</small>
+                      )}
+                      {sg.retry_count > 0 && (
+                        <small style={{ color: '#b45309', display: 'block' }}>Retries: {sg.retry_count}</small>
+                      )}
+                    </div>
+                    <span className={`subgoal-badge ${sg.completed ? 'completed' : sg.status === 'blocked' ? 'blocked' : ''}`}>
+                      {sg.completed ? 'done' : (sg.status || 'pending')}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="ws-card">
@@ -590,7 +684,7 @@ function AgentWorkspace({ task, onStop, onApprovalDecision, onNewTask, onViewRec
                     <span>LIVE PLAYWRIGHT CHROMIUM (READ-ONLY VIEW)</span>
                   </div>
 
-                  {!screenshotError ? (
+                  {task.has_screenshot && !screenshotError ? (
                     <img
                       src={screenshotUrl}
                       alt="Live Playwright Chromium View"
@@ -600,8 +694,12 @@ function AgentWorkspace({ task, onStop, onApprovalDecision, onNewTask, onViewRec
                   ) : (
                     <div className="browser-fallback">
                       <Monitor size={42} />
-                      <strong>Playwright Chromium Window Active</strong>
-                      <p>Browser session is running on local desktop. Visible Chromium window is active.</p>
+                      <strong>{task.has_screenshot ? 'Screenshot temporarily unavailable' : 'Playwright Chromium Window Active'}</strong>
+                      <p>
+                        {isFinished
+                          ? 'Session ended — no captured browser frame is stored for this view.'
+                          : 'Browser session is running on local desktop. Waiting for rendered Chromium screenshot...'}
+                      </p>
                       <button
                         className="button secondary small"
                         onClick={() => { setScreenshotError(false); setScreenshotTimestamp(Date.now()) }}
@@ -645,6 +743,9 @@ function AgentWorkspace({ task, onStop, onApprovalDecision, onNewTask, onViewRec
                               <div className="bdom-card-top">
                                 <span className="bdom-card-tag">{el.tag || el.role || 'element'}</span>
                                 <span className="bdom-card-id">{el.id}</span>
+                                {el.viewport_zone && <span className="zone-pill">{el.viewport_zone}</span>}
+                                {el.in_viewport === false && <span className="zone-pill">offscreen</span>}
+                                {(el.duplicate_count || 0) > 1 && <span className="zone-pill">dup x{el.duplicate_count}</span>}
                                 {el.type && <span style={{ fontSize: '10px', color: '#64748b' }}>type={el.type}</span>}
                                 {el.name && <span style={{ fontSize: '10px', color: '#64748b' }}>name={el.name}</span>}
                               </div>
@@ -708,6 +809,59 @@ function AgentWorkspace({ task, onStop, onApprovalDecision, onNewTask, onViewRec
 
         {/* ── RIGHT PANE: DOM Observation & AI Reasoning ────────────── */}
         <section className="ws-panel ws-right-pane">
+          {/* Manual Intervention / Auth / Clarification Card */}
+          {isPausedState && (
+            <div className="ws-intervention-card">
+              <div className="ws-intervention-head">
+                <MessageSquare size={20} />
+                <div>
+                  <strong>
+                    {task.manual_intervention?.type === 'manual_auth'
+                      ? 'Manual Authentication / CAPTCHA Required'
+                      : task.manual_intervention?.type === 'clarification'
+                      ? 'Clarification Requested'
+                      : 'Task Paused (Browser Preserved)'}
+                  </strong>
+                  <small>
+                    Visible Chromium remains open with your session preserved.
+                  </small>
+                </div>
+              </div>
+              <div className="ws-intervention-body">
+                <p style={{ margin: 0 }}>
+                  {task.manual_intervention?.reason || 'Complete verification directly in the visible Chromium window, then click Resume.'}
+                </p>
+                {task.manual_intervention?.url && (
+                  <small style={{ color: '#475569', wordBreak: 'break-all' }}>
+                    Page: {task.manual_intervention.url}
+                  </small>
+                )}
+                {task.manual_intervention?.type === 'clarification' && (
+                  <input
+                    type="text"
+                    className="ws-clarify-input"
+                    placeholder="Provide clarification for JARVIS (e.g., choose container or item)..."
+                    value={clarificationText}
+                    onChange={e => setClarificationText(e.target.value)}
+                  />
+                )}
+              </div>
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                <button
+                  className="button primary small"
+                  onClick={handleResumeClick}
+                  disabled={pauseBusy}
+                >
+                  {pauseBusy ? <LoaderCircle size={14} className="spin" /> : <Play size={14} />}
+                  {task.manual_intervention?.type === 'manual_auth' ? 'Completed in Browser — Resume' : 'Resume Task'}
+                </button>
+                <button className="button danger-ghost small" onClick={handleStop} disabled={stopSubmitting}>
+                  <Square size={13} /> Cancel Task
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Human Approval Alert Card (JARVIS Section 9) */}
           {isPendingApproval && (
             <div className="ws-approval-alert-card">
@@ -1210,8 +1364,14 @@ function App() {
     try { return JSON.parse(sessionStorage.getItem(ACTIVE_TASK_KEY) || 'null') } catch { return null }
   })
   const [backendHealthy, setBackendHealthy] = useState(false)
+  const [healthData, setHealthData] = useState(null)
+  const [backendHistory, setBackendHistory] = useState([])
+  const [selectedReportId, setSelectedReportId] = useState(null)
+  const [loadedReport, setLoadedReport] = useState(null)
+  const [llmDiag, setLlmDiag] = useState(null)
+  const [llmDiagBusy, setLlmDiagBusy] = useState(false)
 
-  // Real HTTP probe for backend health (Section G: checked rather than inferred)
+  // Real HTTP probe for backend health & non-secret runtime settings
   useEffect(() => {
     if (!API_BASE) {
       setBackendHealthy(false)
@@ -1221,7 +1381,10 @@ function App() {
     const checkHealth = async () => {
       try {
         const resp = await axios.get(`${API_BASE}/health`, { timeout: 3500 })
-        if (isMounted) setBackendHealthy(resp.status === 200)
+        if (isMounted) {
+          setBackendHealthy(resp.status === 200)
+          if (resp.data) setHealthData(resp.data)
+        }
       } catch {
         if (isMounted) setBackendHealthy(false)
       }
@@ -1233,6 +1396,18 @@ function App() {
       clearInterval(interval)
     }
   }, [])
+
+  const fetchBackendHistory = async () => {
+    if (!API_BASE) return
+    try {
+      const resp = await axios.get(`${API_BASE}/api/automation/history?limit=100`, { timeout: 5000 })
+      if (Array.isArray(resp.data?.tasks)) setBackendHistory(resp.data.tasks)
+    } catch {}
+  }
+
+  useEffect(() => {
+    if (user && backendHealthy) fetchBackendHistory()
+  }, [user?.email, backendHealthy, view])
 
   // Sync session & local storage
   useEffect(() => {
@@ -1288,9 +1463,18 @@ function App() {
               error: data.error || prev.error,
               latest_dom: data.latest_dom || prev.latest_dom,
               pending_approval: data.pending_approval,
+              manual_intervention: data.manual_intervention ?? null,
+              paused: Boolean(data.paused),
+              browser_resumable: Boolean(data.browser_resumable),
+              current_subgoal: data.current_subgoal || null,
               downloaded_files: data.downloaded_files || prev.downloaded_files,
               extracted_data: data.extracted_data || prev.extracted_data || [],
               subgoals: data.subgoals || prev.subgoals || [],
+              failed_actions: data.failed_actions || prev.failed_actions || [],
+              recovery_actions: data.recovery_actions || prev.recovery_actions || [],
+              visited_urls: data.visited_urls || prev.visited_urls || [],
+              final_report: data.final_report || prev.final_report || null,
+              has_screenshot: Boolean(data.has_screenshot),
               events: data.events?.length ? data.events : prev.events,
               verified: data.verified,
               verification_details: data.verification_details,
@@ -1331,6 +1515,21 @@ function App() {
           try {
             const payload = JSON.parse(e.data)
             if (payload) {
+              if (payload.type === 'stream_end') {
+                setActiveTask(prev => {
+                  if (!prev || prev.id !== taskId) return prev
+                  return {
+                    ...prev,
+                    status: payload.status || prev.status,
+                    lifecycle_status: payload.lifecycle_status || prev.lifecycle_status,
+                    result_summary: payload.result_summary || prev.result_summary,
+                    updated_at: isoNow(),
+                  }
+                })
+                pollStatus()
+                fetchBackendHistory()
+                return
+              }
               setActiveTask(prev => {
                 if (!prev || prev.id !== taskId) return prev
                 const existingEvents = prev.events || []
@@ -1490,7 +1689,6 @@ function App() {
       password: credentials.noLogin ? '' : credentials.password
     }
     setCredentials({ username: '', password: '', noLogin: false })
-    setPrompt('')
     setBusy(true)
     setError('')
     setNotice('')
@@ -1519,6 +1717,29 @@ function App() {
       const data = response.data || {}
       const taskId = data.task_id || makeId()
 
+      if (data.allowed === false || data.status === 'invalid') {
+        const blockMsg = data.reason || data.message || 'Blocked by JARVIS security policy.'
+        const blockedRec = {
+          id: taskId,
+          url: safeUrlForRecords(normalizedTargetUrl),
+          prompt: redactSecrets(naturalInstruction, [oneTimeCredentials.username, oneTimeCredentials.password]),
+          status: 'Blocked',
+          createdAt: isoNow(),
+          category: 'Security policy',
+          result: blockMsg,
+          approved: false,
+          steps: ['Backend pre-execution security validation blocked task'],
+          host: hostOf(normalizedTargetUrl),
+        }
+        persistRecords(c => [blockedRec, ...c].slice(0, 200))
+        addLog('Request blocked by backend security', { website: normalizedTargetUrl, prompt: naturalInstruction, detail: blockMsg, requestId: taskId })
+        setError(blockMsg)
+        return
+      }
+
+      setPrompt('')
+      setSelectedReportId(null)
+      setLoadedReport(null)
       const initialTask = {
         id: taskId,
         url: normalizedTargetUrl,
@@ -1532,6 +1753,7 @@ function App() {
         result_status: null,
         result_summary: null,
         error: null,
+        has_screenshot: false,
         latest_dom: { interactive: { links: [], buttons: [], inputs: [] }, tables_count: 0 },
         pending_approval: data.pending_approval || (data.status === 'needs_approval' && data.reason ? { action: data.reason, reason: data.reason } : null),
         downloaded_files: [],
@@ -1594,7 +1816,8 @@ function App() {
       const data = response.data || {}
       setActiveTask(prev => ({
         ...prev,
-        status: decision ? 'running' : 'stopped',
+        status: decision ? 'running' : 'not_done',
+        lifecycle_status: decision ? 'running' : 'failed',
         pending_approval: null,
         events: [
           ...(prev?.events || []),
@@ -1602,10 +1825,11 @@ function App() {
             timestamp: isoNow(),
             type: 'approval',
             title: decision ? 'Human Approval Granted' : 'Human Approval Rejected',
-            details: { reason: data.message || (decision ? 'Resuming Playwright session' : 'Session stopped') }
+            details: { reason: data.message || (decision ? 'Resuming Playwright session' : 'Task cancelled by denial') }
           }
         ]
       }))
+      if (!decision) fetchBackendHistory()
       addLog(decision ? 'Action approved in session' : 'Action rejected in session', {
         website: activeTask.url,
         prompt: activeTask.prompt,
@@ -1645,6 +1869,103 @@ function App() {
     }
   }
 
+  const handlePauseTask = async () => {
+    if (!activeTask?.id || !API_BASE) return
+    try {
+      await axios.post(`${API_BASE}/api/automation/${activeTask.id}/pause`)
+      setActiveTask(prev => prev ? { ...prev, paused: true, status: 'paused', lifecycle_status: 'paused' } : prev)
+    } catch (err) {
+      setError(`Unable to pause task: ${err.response?.data?.detail || err.message}`)
+    }
+  }
+
+  const handleResumeTask = async (pauseRequestId, clarificationResponse) => {
+    if (!activeTask?.id || !API_BASE) return
+    try {
+      await axios.post(`${API_BASE}/api/automation/${activeTask.id}/resume`, {
+        pause_request_id: pauseRequestId || undefined,
+        clarification_response: clarificationResponse || undefined,
+      })
+      setActiveTask(prev => prev ? { ...prev, paused: false, manual_intervention: null, status: 'running', lifecycle_status: 'running' } : prev)
+    } catch (err) {
+      setError(`Unable to resume task: ${err.response?.data?.detail || err.message}`)
+    }
+  }
+
+  const handleRetryTask = async (sourceTaskId) => {
+    if (!sourceTaskId || !API_BASE) return
+    try {
+      const resp = await axios.post(`${API_BASE}/api/automation/${sourceTaskId}/retry`)
+      const data = resp.data || {}
+      if (data.task_id) {
+        setSelectedReportId(null)
+        setLoadedReport(null)
+        setActiveTask({
+          id: data.task_id,
+          url: backendHistory.find(h => h.task_id === sourceTaskId)?.website_url || activeTask?.url || '',
+          prompt: backendHistory.find(h => h.task_id === sourceTaskId)?.instruction || activeTask?.prompt || '',
+          status: data.status || 'started',
+          lifecycle_status: data.status === 'needs_approval' ? 'waiting_for_approval' : 'pending',
+          step: 0,
+          current_action: 'initializing',
+          events: [],
+          downloaded_files: [],
+          subgoals: [],
+          failed_actions: [],
+          recovery_actions: [],
+          startedAt: isoNow(),
+        })
+        setView('workspace')
+        fetchBackendHistory()
+      }
+    } catch (err) {
+      setError(`Unable to retry task: ${err.response?.data?.detail || err.message}`)
+    }
+  }
+
+  const handleOpenReport = async (taskId) => {
+    if (!taskId) return
+    setSelectedReportId(taskId)
+    setView('reports')
+    if (!API_BASE) return
+    try {
+      const resp = await axios.get(`${API_BASE}/api/automation/${taskId}/report`)
+      if (resp.data) setLoadedReport(resp.data)
+    } catch {
+      if (activeTask?.id === taskId && activeTask?.final_report) setLoadedReport(activeTask.final_report)
+    }
+  }
+
+  const handleRunLlmDiag = async () => {
+    if (!API_BASE) return
+    setLlmDiagBusy(true)
+    try {
+      const resp = await axios.get(`${API_BASE}/api/llm/diagnostic`, { timeout: 15000 })
+      setLlmDiag(resp.data)
+    } catch (err) {
+      setLlmDiag({ ok: false, error: err.response?.data?.detail || err.message })
+    } finally {
+      setLlmDiagBusy(false)
+    }
+  }
+
+  const aggregatedDownloads = useMemo(() => {
+    const out = []
+    const seenKeys = new Set()
+    const collectFrom = (tid, urlVal, files) => {
+      ;(files || []).forEach((f, idx) => {
+        const fname = typeof f === 'string' ? f.split(/[\\/]/).pop() : (f.filename || f.name || `artifact_${idx + 1}`)
+        const key = `${tid}:${fname}`
+        if (!tid || !fname || seenKeys.has(key)) return
+        seenKeys.add(key)
+        out.push({ taskId: tid, url: urlVal, filename: fname, size_bytes: f.size_bytes || 0, path: f.path || '' })
+      })
+    }
+    if (activeTask) collectFrom(activeTask.id, activeTask.url, activeTask.downloaded_files)
+    backendHistory.forEach(item => collectFrom(item.task_id, item.website_url, item.downloaded_files))
+    return out
+  }, [activeTask, backendHistory])
+
   const removeRecord = id => {
     persistRecords(current => current.filter(item => item.id !== id))
     if (selectedId === id) setSelectedId(null)
@@ -1658,7 +1979,7 @@ function App() {
 
   if (!user) return <AuthScreen onAuthenticated={authenticate} />
 
-  const isTaskRunning = activeTask && ['started', 'running', 'in_progress', 'needs_approval'].includes(activeTask.status)
+  const isTaskRunning = activeTask && ['started', 'running', 'in_progress', 'needs_approval', 'paused', 'waiting_manual_auth', 'waiting_for_manual_auth', 'waiting_clarification'].includes(activeTask.status)
 
   return (
     <div className="app-shell">
@@ -1675,42 +1996,44 @@ function App() {
           </button>
         </div>
 
-        <div className="side-label">WORKSPACE</div>
-        <button
-          className={`nav-item ${view === 'console' ? 'active' : ''}`}
-          onClick={() => { setView('console'); setMobileMenu(false) }}
-        >
-          <LayoutDashboard size={17} />
-          <span>Task console</span>
+        <div className="side-label">CORE</div>
+        <button className={`nav-item ${view === 'dashboard' ? 'active' : ''}`} onClick={() => { setView('dashboard'); setMobileMenu(false) }}>
+          <LayoutDashboard size={17} /><span>Dashboard</span>
+        </button>
+        <button className={`nav-item ${view === 'console' ? 'active' : ''}`} onClick={() => { setView('console'); setMobileMenu(false) }}>
+          <Plus size={17} /><span>New Task</span>
+        </button>
+        <button className={`nav-item ${view === 'workspace' ? 'active' : ''}`} onClick={() => { setView('workspace'); setMobileMenu(false) }}>
+          <Monitor size={17} /><span>Live Execution</span>
+          {activeTask && (isTaskRunning ? <span className="live-dot-pulse" title="Live task running" /> : <b>Active</b>)}
         </button>
 
-        {activeTask && (
-          <button
-            className={`nav-item ${view === 'workspace' ? 'active' : ''}`}
-            onClick={() => { setView('workspace'); setMobileMenu(false) }}
-          >
-            <Monitor size={17} />
-            <span>Agent workspace</span>
-            {isTaskRunning ? <span className="live-dot-pulse" title="Live task running" /> : <b>Active</b>}
-          </button>
-        )}
-
-        <button
-          className={`nav-item ${view === 'records' ? 'active' : ''}`}
-          onClick={() => { setView('records'); setMobileMenu(false) }}
-        >
-          <FileText size={17} />
-          <span>Past records</span>
-          <b>{records.length}</b>
+        <div className="side-label nav-section-divider">MONITORING</div>
+        <button className={`nav-item ${view === 'observation' ? 'active' : ''}`} onClick={() => { setView('observation'); setMobileMenu(false) }}>
+          <Code size={17} /><span>Browser Observation</span>
+        </button>
+        <button className={`nav-item ${view === 'actions' ? 'active' : ''}`} onClick={() => { setView('actions'); setMobileMenu(false) }}>
+          <Activity size={17} /><span>Action History</span>
+        </button>
+        <button className={`nav-item ${view === 'approvals' ? 'active' : ''}`} onClick={() => { setView('approvals'); setMobileMenu(false) }}>
+          <ShieldCheck size={17} /><span>Approval Center</span>
+          <b>{(activeTask?.status === 'needs_approval' || activeTask?.manual_intervention) ? 1 : approvals.length}</b>
         </button>
 
-        <button
-          className={`nav-item ${view === 'approvals' ? 'active' : ''}`}
-          onClick={() => { setView('approvals'); setMobileMenu(false) }}
-        >
-          <ShieldCheck size={17} />
-          <span>Approvals</span>
-          <b>{approvals.length}</b>
+        <div className="side-label nav-section-divider">ARTIFACTS &amp; SYSTEM</div>
+        <button className={`nav-item ${view === 'reports' ? 'active' : ''}`} onClick={() => { if (activeTask?.id && selectedReportId !== activeTask.id && !loadedReport) handleOpenReport(activeTask.id); else if (activeTask?.id && !selectedReportId) handleOpenReport(activeTask.id); else setView('reports'); setMobileMenu(false) }}>
+          <ListChecks size={17} /><span>Task Reports</span>
+        </button>
+        <button className={`nav-item ${view === 'downloads' ? 'active' : ''}`} onClick={() => { setView('downloads'); setMobileMenu(false) }}>
+          <Download size={17} /><span>Downloaded Files</span>
+          <b>{aggregatedDownloads.length}</b>
+        </button>
+        <button className={`nav-item ${view === 'records' ? 'active' : ''}`} onClick={() => { setView('records'); setMobileMenu(false) }}>
+          <History size={17} /><span>Task History</span>
+          <b>{backendHistory.length || records.length}</b>
+        </button>
+        <button className={`nav-item ${view === 'settings' ? 'active' : ''}`} onClick={() => { setView('settings'); setMobileMenu(false) }}>
+          <Settings size={17} /><span>Settings</span>
         </button>
 
         <div className="sidebar-bottom">
@@ -1748,13 +2071,18 @@ function App() {
             <div className="crumb">
               JARVIS <ChevronRight size={14} />{' '}
               <strong>
-                {view === 'console'
-                  ? 'Task console'
-                  : view === 'workspace'
-                  ? 'Agent workspace'
-                  : view === 'records'
-                  ? 'Past records'
-                  : 'Approvals'}
+                {{
+                  dashboard: 'Dashboard',
+                  console: 'New Task',
+                  workspace: 'Live Execution',
+                  observation: 'Browser Observation',
+                  actions: 'Action History',
+                  approvals: 'Approval Center',
+                  reports: 'Task Reports',
+                  downloads: 'Downloaded Files',
+                  records: 'Task History',
+                  settings: 'Settings',
+                }[view] || 'New Task'}
               </strong>
             </div>
           </div>
@@ -1774,6 +2102,91 @@ function App() {
         </header>
 
         <div className="page-content">
+          {/* ════════════ VIEW 0: DASHBOARD ═════════════════════════════ */}
+          {view === 'dashboard' && (
+            <>
+              <section className="page-heading">
+                <div>
+                  <div className="eyebrow"><span /> JARVIS COMMAND OVERVIEW</div>
+                  <h1>Autonomous Agent Dashboard</h1>
+                  <p>Real-time system health, verified task metrics, downloads, and recent executions.</p>
+                </div>
+                <button className="button primary" onClick={() => setView('console')}>
+                  <Plus size={16} /> Launch New Task
+                </button>
+              </section>
+
+              <div className="kpi-grid">
+                <div className="kpi-card">
+                  <span className="kpi-label">Runtime</span>
+                  <strong className="kpi-value">{backendHealthy ? 'Online' : 'Offline'}</strong>
+                  <span className="kpi-sub">{healthData?.llm_provider || 'groq'} · {healthData?.groq_model || 'openai/gpt-oss-120b'}</span>
+                </div>
+                <div className="kpi-card">
+                  <span className="kpi-label">Completed Runs</span>
+                  <strong className="kpi-value">
+                    {backendHistory.filter(t => t.lifecycle_status === 'completed' || t.status === 'completed').length}
+                  </strong>
+                  <span className="kpi-sub">Verified across {backendHistory.length} recorded runs</span>
+                </div>
+                <div className="kpi-card">
+                  <span className="kpi-label">Verified Downloads</span>
+                  <strong className="kpi-value">{aggregatedDownloads.length}</strong>
+                  <span className="kpi-sub">Task-isolated nonzero artifacts</span>
+                </div>
+                <div className="kpi-card">
+                  <span className="kpi-label">Attention Needed</span>
+                  <strong className="kpi-value">
+                    {(activeTask?.pending_approval || activeTask?.manual_intervention) ? 1 : 0}
+                  </strong>
+                  <span className="kpi-sub">Approvals or manual auth waits</span>
+                </div>
+              </div>
+
+              <section className="panel list-panel">
+                <div className="list-toolbar">
+                  <div>
+                    <h2>Recent Executions</h2>
+                    <p>Persistent execution runs loaded directly from backend storage</p>
+                  </div>
+                  <button className="button secondary small" onClick={fetchBackendHistory}>
+                    <RefreshCw size={14} /> Refresh
+                  </button>
+                </div>
+                {backendHistory.length === 0 ? (
+                  <div className="empty-state">
+                    <div><Bot size={23} /></div>
+                    <strong>No executed tasks recorded yet</strong>
+                    <p>Start a new task to watch JARVIS inspect real websites in visible Chromium.</p>
+                  </div>
+                ) : (
+                  <div className="record-table">
+                    <div className="record-table-head">
+                      <span>WEBSITE</span>
+                      <span>INSTRUCTION</span>
+                      <span>UPDATED</span>
+                      <span>STATUS</span>
+                      <span />
+                    </div>
+                    {backendHistory.slice(0, 8).map(item => (
+                      <button
+                        key={item.task_id}
+                        className="record-row"
+                        onClick={() => handleOpenReport(item.task_id)}
+                      >
+                        <span className="record-website"><Globe2 size={15} /><strong>{item.website_url}</strong></span>
+                        <span className="record-prompt">{item.instruction}</span>
+                        <span className="record-date">{formatDate(item.updated_at || item.started_at)}</span>
+                        <span><StatusPill status={item.lifecycle_status || item.status} /></span>
+                        <ChevronRight size={16} />
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </section>
+            </>
+          )}
+
           {/* ════════════ VIEW 1: TASK CONSOLE ══════════════════════════ */}
           {view === 'console' && (
             <>
@@ -1931,14 +2344,307 @@ function App() {
           )}
 
           {/* ════════════ VIEW 2: LIVE AGENT WORKSPACE (Issue 1 & 7) ═══════ */}
+          {view === 'workspace' && !activeTask && (
+            <section className="panel">
+              <div className="empty-state">
+                <div><Monitor size={24} /></div>
+                <strong>No active execution session</strong>
+                <p>Start a browser task from New Task or inspect historical reports in Task History.</p>
+                <button className="button primary small" onClick={() => setView('console')}>
+                  <Plus size={14} /> Create New Task
+                </button>
+              </div>
+            </section>
+          )}
           {view === 'workspace' && activeTask && (
             <AgentWorkspace
               task={activeTask}
+              maxSteps={healthData?.max_steps || 25}
               onStop={handleStopTask}
+              onPause={handlePauseTask}
+              onResume={handleResumeTask}
+              onRetry={handleRetryTask}
+              onOpenReport={handleOpenReport}
               onApprovalDecision={handleApprovalDecision}
+              onTaskPatch={patch => setActiveTask(prev => prev ? { ...prev, ...patch } : prev)}
               onNewTask={() => setView('console')}
               onViewRecords={() => setView('records')}
             />
+          )}
+
+          {/* ════════════ VIEW 3B: BROWSER OBSERVATION ═════════════════════ */}
+          {view === 'observation' && (
+            <>
+              <section className="page-heading compact">
+                <div>
+                  <div className="eyebrow"><span /> DOM &amp; LAYOUT EXTRACTION</div>
+                  <h1>Browser Observation</h1>
+                  <p>Live extracted interactive elements, viewport zones, tables, modals, and visited URLs.</p>
+                </div>
+              </section>
+              {!activeTask ? (
+                <section className="panel"><div className="empty-state"><div><Code size={22} /></div><strong>No active DOM snapshot</strong><p>Start a task to observe extracted interactive elements and viewport geometry.</p></div></section>
+              ) : (
+                <section className="panel" style={{ padding: '18px' }}>
+                  <div className="ws-meta-row" style={{ marginBottom: '12px' }}>
+                    <span className="ws-label">OBSERVED URL</span>
+                    <strong>{activeTask.current_url || activeTask.url}</strong>
+                  </div>
+                  {(activeTask.visited_urls || []).length > 0 && (
+                    <div className="report-section">
+                      <h3>Visited URLs ({activeTask.visited_urls.length})</h3>
+                      <ul style={{ margin: 0, paddingLeft: '18px', fontSize: '13px' }}>
+                        {activeTask.visited_urls.map((u, idx) => <li key={idx}>{u}</li>)}
+                      </ul>
+                    </div>
+                  )}
+                  <div className="report-section">
+                    <h3>Interactive Elements ({(activeTask.latest_dom?.elements || []).length})</h3>
+                    {(activeTask.latest_dom?.elements || []).length === 0 ? (
+                      <p style={{ color: '#64748b', fontSize: '13px' }}>No interactive elements extracted yet.</p>
+                    ) : (
+                      <div style={{ display: 'grid', gap: '8px', maxHeight: '420px', overflowY: 'auto' }}>
+                        {activeTask.latest_dom.elements.slice(0, 60).map((el, i) => (
+                          <div key={i} className="dom-item-row">
+                            <div className="dom-item-info">
+                              <span className="dom-item-tag">{el.id || el.tag}</span>
+                              <span className="dom-item-txt">{el.text || el.label || el.placeholder || el.aria_label || el.name || '(no label)'}</span>
+                            </div>
+                            <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+                              {el.viewport_zone && <span className="subgoal-badge">{el.viewport_zone}</span>}
+                              {el.in_viewport === false && <span className="subgoal-badge blocked">offscreen</span>}
+                              {(el.duplicate_count || 0) > 1 && <span className="subgoal-badge">dup x{el.duplicate_count}</span>}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </section>
+              )}
+            </>
+          )}
+
+          {/* ════════════ VIEW 3C: ACTION HISTORY ══════════════════════════ */}
+          {view === 'actions' && (
+            <>
+              <section className="page-heading compact">
+                <div>
+                  <div className="eyebrow"><span /> EXECUTION &amp; RECOVERY TRACE</div>
+                  <h1>Action History</h1>
+                  <p>Real execution actions, detected failure classifications, automatic recoveries, and SSE events.</p>
+                </div>
+              </section>
+              <section className="panel" style={{ padding: '18px' }}>
+                {!activeTask ? (
+                  <div className="empty-state"><div><Activity size={22} /></div><strong>No active action trace</strong><p>Start or select a task to inspect step actions, failures, and recoveries.</p></div>
+                ) : (
+                  <>
+                    {(activeTask.failed_actions || []).length > 0 && (
+                      <div className="report-section">
+                        <h3>Failed Actions &amp; Classified Causes ({activeTask.failed_actions.length})</h3>
+                        {activeTask.failed_actions.map((fl, idx) => (
+                          <div key={idx} className="subgoal-row blocked" style={{ marginBottom: '6px' }}>
+                            <div><strong>[{fl.category}]</strong> {fl.action} ({fl.target}) — {fl.reason}</div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {(activeTask.recovery_actions || []).length > 0 && (
+                      <div className="report-section">
+                        <h3>Recovery Actions ({activeTask.recovery_actions.length})</h3>
+                        {activeTask.recovery_actions.map((rc, idx) => (
+                          <div key={idx} className="subgoal-row completed" style={{ marginBottom: '6px' }}>
+                            <div>Recovery <code>{rc.recovery_action}</code> after <strong>{rc.failure_category}</strong></div>
+                            <span className="subgoal-badge completed">{rc.success ? 'ok' : 'failed'}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div className="report-section">
+                      <h3>Real-Time Event Stream ({(activeTask.events || []).length})</h3>
+                      <div style={{ display: 'grid', gap: '6px', maxHeight: '420px', overflowY: 'auto' }}>
+                        {(activeTask.events || []).map((ev, idx) => (
+                          <div key={idx} className="subgoal-row">
+                            <div>
+                              <strong>{ev.title}</strong>
+                              {ev.details?.reason && <div style={{ color: '#475569' }}>{ev.details.reason}</div>}
+                            </div>
+                            <span className="subgoal-badge">{ev.type}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </>
+                )}
+              </section>
+            </>
+          )}
+
+          {/* ════════════ VIEW 3D: TASK REPORTS ════════════════════════════ */}
+          {view === 'reports' && (
+            <>
+              <section className="page-heading compact">
+                <div>
+                  <div className="eyebrow"><span /> GROUNDED TASK REPORT</div>
+                  <h1>Task Reports</h1>
+                  <p>Truthful verification report built from executed browser observations and artifacts.</p>
+                </div>
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                  {backendHistory.length > 0 && (
+                    <select
+                      className="ws-clarify-input"
+                      style={{ width: 'auto', minWidth: '220px' }}
+                      value={loadedReport?.run_id || selectedReportId || activeTask?.id || ''}
+                      onChange={e => e.target.value && handleOpenReport(e.target.value)}
+                      aria-label="Select task report"
+                    >
+                      <option value="">Select task report...</option>
+                      {backendHistory.slice(0, 30).map(h => (
+                        <option key={h.task_id} value={h.task_id}>
+                          {h.task_id} — {(h.instruction || h.website_url || '').slice(0, 42)}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  {(loadedReport?.run_id || selectedReportId || activeTask?.id) && (
+                    <a
+                      className="button primary"
+                      href={`${API_BASE}/api/automation/${loadedReport?.run_id || selectedReportId || activeTask?.id}/report?format=markdown`}
+                      download={`jarvis_report_${loadedReport?.run_id || selectedReportId || activeTask?.id}.md`}
+                    >
+                      <Download size={16} /> Export Markdown (.md)
+                    </a>
+                  )}
+                </div>
+              </section>
+              {(() => {
+                const rep = loadedReport || activeTask?.final_report
+                if (!rep) {
+                  return (
+                    <section className="panel">
+                      <div className="empty-state">
+                        <div><ListChecks size={22} /></div>
+                        <strong>No report selected</strong>
+                        <p>Run a task or pick any historical task from Task History or Dashboard to view its verified report.</p>
+                      </div>
+                    </section>
+                  )
+                }
+                return (
+                  <section className="panel" style={{ padding: '18px' }}>
+                    <div className="report-section">
+                      <h3>Task Overview — <code>{rep.run_id}</code></h3>
+                      <p><strong>Instruction:</strong> {rep.instruction}</p>
+                      <p><strong>Summary:</strong> {rep.summary || 'Pending / in progress'}</p>
+                      <StatusPill status={rep.lifecycle_status || rep.status} />
+                    </div>
+                    <div className="report-section">
+                      <h3>Websites Visited ({(rep.websites_visited || []).length})</h3>
+                      <ul style={{ margin: 0, paddingLeft: '18px', fontSize: '13px' }}>
+                        {(rep.websites_visited || []).map((u, i) => <li key={i}>{u}</li>)}
+                      </ul>
+                    </div>
+                    <div className="report-section">
+                      <h3>Subgoals Completed ({(rep.subgoals_completed || []).length})</h3>
+                      {(rep.subgoals_completed || []).length === 0 ? <p style={{ fontSize: '13px', color: '#64748b' }}>None verified yet.</p> : (
+                        <div className="subgoal-list">
+                          {rep.subgoals_completed.map((sg, i) => (
+                            <div key={i} className="subgoal-row completed">
+                              <span><strong>{sg.id}:</strong> {sg.description} ({sg.verification_evidence || 'verified'})</span>
+                              <span className="subgoal-badge completed">done</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    <div className="report-section">
+                      <h3>Verification Evidence &amp; Limitations</h3>
+                      {(rep.verification_evidence || []).map((ev, i) => <div key={i} style={{ fontSize: '13px', marginBottom: '4px' }}>• {ev}</div>)}
+                      {(rep.limitations || []).map((lim, i) => <div key={i} style={{ fontSize: '13px', color: '#b91c1c', marginTop: '4px' }}>⚠ {lim}</div>)}
+                    </div>
+                  </section>
+                )
+              })()}
+            </>
+          )}
+
+          {/* ════════════ VIEW 3E: DOWNLOADED FILES ════════════════════════ */}
+          {view === 'downloads' && (
+            <>
+              <section className="page-heading compact">
+                <div>
+                  <div className="eyebrow"><span /> VERIFIED DISK ARTIFACTS</div>
+                  <h1>Downloaded Files</h1>
+                  <p>Real files downloaded by JARVIS, strictly isolated per task ID.</p>
+                </div>
+              </section>
+              <section className="panel list-panel">
+                {aggregatedDownloads.length === 0 ? (
+                  <div className="empty-state">
+                    <div><Download size={22} /></div>
+                    <strong>No verified downloads yet</strong>
+                    <p>When JARVIS downloads and verifies a nonzero file on disk, it appears here.</p>
+                  </div>
+                ) : (
+                  <div style={{ padding: '16px', display: 'grid', gap: '10px' }}>
+                    {aggregatedDownloads.map((item, idx) => (
+                      <div key={idx} className="ws-file-item">
+                        <FileText size={16} className="file-icon" />
+                        <div className="file-info">
+                          <strong>{item.filename}</strong>
+                          <small>Task: <code>{item.taskId}</code> · {item.size_bytes} bytes · {item.url}</small>
+                        </div>
+                        <a
+                          href={`${API_BASE}/api/automation/${item.taskId}/download/${encodeURIComponent(item.filename)}`}
+                          className="button subtle small ws-dl-btn"
+                          download={item.filename}
+                        >
+                          <Download size={13} /> Download
+                        </a>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            </>
+          )}
+
+          {/* ════════════ VIEW 3F: SETTINGS ════════════════════════════════ */}
+          {view === 'settings' && (
+            <>
+              <section className="page-heading compact">
+                <div>
+                  <div className="eyebrow"><span /> RUNTIME CONFIGURATION</div>
+                  <h1>Settings</h1>
+                  <p>Non-secret runtime parameters reported by the JARVIS backend. API keys are never exposed.</p>
+                </div>
+                <button className="button secondary small" onClick={handleRunLlmDiag} disabled={llmDiagBusy}>
+                  {llmDiagBusy ? <LoaderCircle size={14} className="spin" /> : <Zap size={14} />}
+                  Test Groq Connection
+                </button>
+              </section>
+              <section className="panel" style={{ padding: '18px' }}>
+                <div className="settings-grid">
+                  <div className="setting-item"><label>LLM PROVIDER</label><strong>{healthData?.llm_provider || 'groq'}</strong></div>
+                  <div className="setting-item"><label>PRIMARY MODEL</label><strong>{healthData?.groq_model || 'openai/gpt-oss-120b'}</strong></div>
+                  <div className="setting-item"><label>API KEY CONFIGURED</label><strong>{healthData?.llm_key_set ? 'Configured (Hidden)' : 'Missing'}</strong></div>
+                  <div className="setting-item"><label>VISIBLE CHROMIUM</label><strong>{healthData ? (!healthData.browser_headless ? 'Enabled (Visible)' : 'Headless') : 'Unknown'}</strong></div>
+                  <div className="setting-item"><label>MAX STEPS PER TASK</label><strong>{healthData?.max_steps ?? 25}</strong></div>
+                  <div className="setting-item"><label>MANUAL AUTH TIMEOUT</label><strong>{healthData?.manual_auth_timeout_seconds ?? 300}s</strong></div>
+                </div>
+                {llmDiag && (() => {
+                  const diagOk = Boolean(llmDiag.connected ?? llmDiag.ok)
+                  return (
+                    <div className={`alert ${diagOk ? 'alert-info' : 'alert-error'}`} style={{ marginTop: '14px' }}>
+                      {diagOk
+                        ? `Groq Connected (${llmDiag.provider || 'groq'} · ${llmDiag.model || ''}, ${llmDiag.latency_ms ?? '?'}ms)`
+                        : `Groq Diagnostic Error: ${llmDiag.error || (!llmDiag.key_configured ? 'API key missing' : 'Connection failed')}`}
+                    </div>
+                  )
+                })()}
+              </section>
+            </>
           )}
 
           {/* ════════════ VIEW 3: PAST RECORDS ═══════════════════════════ */}
@@ -1947,8 +2653,8 @@ function App() {
               <section className="page-heading compact">
                 <div>
                   <div className="eyebrow"><span /> YOUR TASK HISTORY</div>
-                  <h1>Past records</h1>
-                  <p>Each record shows only the website link and instruction. Credentials are never saved.</p>
+                  <h1>Task History</h1>
+                  <p>Persistent execution runs and local requests. Credentials are never stored.</p>
                 </div>
                 <button className="button primary" onClick={() => setView('console')}>
                   <Plus size={16} /> New task
@@ -1959,9 +2665,12 @@ function App() {
                 <div className="list-toolbar">
                   <div>
                     <h2>Task records</h2>
-                    <p>{records.length} saved request{records.length === 1 ? '' : 's'}</p>
+                    <p>{backendHistory.length > 0 ? `${backendHistory.length} recorded run${backendHistory.length === 1 ? '' : 's'}` : `${records.length} saved request${records.length === 1 ? '' : 's'}`}</p>
                   </div>
                   <div className="toolbar-actions">
+                    <button className="button secondary small" onClick={fetchBackendHistory}>
+                      <RefreshCw size={14} /> Refresh
+                    </button>
                     <div className="search-box">
                       <Search size={16} />
                       <input
@@ -1980,10 +2689,10 @@ function App() {
                   </div>
                 </div>
 
-                {filteredRecords.length === 0 ? (
+                  {records.length === 0 && backendHistory.length === 0 ? (
                   <div className="empty-state">
                     <div><FileText size={23} /></div>
-                    <strong>{records.length ? 'No matching records' : 'No past records yet'}</strong>
+                    <strong>No past records yet</strong>
                     <p>Submitted website tasks will appear here, safely decoupled from login credentials.</p>
                   </div>
                 ) : (
@@ -1995,59 +2704,89 @@ function App() {
                       <span>STATUS</span>
                       <span />
                     </div>
-                    {filteredRecords.map(record => (
-                      <button
-                        key={record.id}
-                        className={`record-row ${selectedId === record.id ? 'selected' : ''}`}
-                        onClick={() => setSelectedId(selectedId === record.id ? null : record.id)}
-                      >
-                        <span className="record-website">
-                          <Globe2 size={15} />
-                          <strong>{record.url}</strong>
-                        </span>
-                        <span className="record-prompt">{record.prompt}</span>
-                        <span className="record-date">{formatDate(record.createdAt)}</span>
-                        <span><StatusPill status={record.status} /></span>
-                        <ChevronRight size={16} />
-                      </button>
-                    ))}
+                    {(backendHistory.length > 0
+                      ? backendHistory.filter(r => `${r.website_url || ''} ${r.instruction || ''} ${r.status || ''}`.toLowerCase().includes(search.toLowerCase()))
+                      : filteredRecords
+                    ).map(rec => {
+                      const rid = rec.task_id || rec.id
+                      const rurl = rec.website_url || rec.url
+                      const rprompt = rec.instruction || rec.prompt
+                      const rdate = rec.updated_at || rec.started_at || rec.createdAt
+                      const rstatus = rec.lifecycle_status || rec.status
+                      return (
+                        <button
+                          key={rid}
+                          className={`record-row ${selectedId === rid ? 'selected' : ''}`}
+                          onClick={() => setSelectedId(selectedId === rid ? null : rid)}
+                        >
+                          <span className="record-website"><Globe2 size={15} /><strong>{rurl}</strong></span>
+                          <span className="record-prompt">{rprompt}</span>
+                          <span className="record-date">{formatDate(rdate)}</span>
+                          <span><StatusPill status={rstatus} /></span>
+                          <ChevronRight size={16} />
+                        </button>
+                      )
+                    })}
                   </div>
                 )}
 
-                {selectedRecord && (
-                  <div className="record-expanded">
-                    <div className="expanded-heading">
-                      <div>
-                        <span>REQUEST {selectedRecord.id}</span>
-                        <h3>Task details</h3>
+                {(() => {
+                  const chosen = backendHistory.find(h => h.task_id === selectedId) || selectedRecord
+                  if (!chosen) return null
+                  const cid = chosen.task_id || chosen.id
+                  const curl = chosen.website_url || chosen.url
+                  const cprompt = chosen.instruction || chosen.prompt
+                  const cstatus = chosen.lifecycle_status || chosen.status
+                  const csummary = chosen.result_summary || chosen.result
+                  const isTerminal = ['completed', 'failed', 'stopped', 'cancelled', 'blocked', 'not_done', 'invalid'].includes(String(chosen.status || cstatus).toLowerCase())
+                  return (
+                    <div className="record-expanded">
+                      <div className="expanded-heading">
+                        <div>
+                          <span>TASK {cid}</span>
+                          <h3>Execution Details</h3>
+                        </div>
+                        <StatusPill status={cstatus} />
                       </div>
-                      <StatusPill status={selectedRecord.status} />
-                    </div>
-                    <div className="expanded-field">
-                      <label>WEBSITE LINK</label>
-                      <a href={cleanUrl(selectedRecord.url)} target="_blank" rel="noreferrer">
-                        {selectedRecord.url} <ArrowUpRight size={13} />
-                      </a>
-                    </div>
-                    <div className="expanded-field">
-                      <label>PROMPT / INSTRUCTION</label>
-                      <p>{selectedRecord.prompt}</p>
-                    </div>
-                    <div className="expanded-meta">
-                      <span>Created: {formatDate(selectedRecord.createdAt)}</span>
-                      <span>Verification: {selectedRecord.verified ? 'Verified complete' : 'Standard'}</span>
-                    </div>
-                    {selectedRecord.result && (
-                      <div className="record-result">
-                        <Info size={15} />
-                        <span>{selectedRecord.result}</span>
+                      <div className="expanded-field">
+                        <label>WEBSITE LINK</label>
+                        <a href={cleanUrl(curl)} target="_blank" rel="noreferrer">
+                          {curl} <ArrowUpRight size={13} />
+                        </a>
                       </div>
-                    )}
-                    <button className="button danger-ghost" onClick={() => removeRecord(selectedRecord.id)}>
-                      <Trash2 size={14} /> Delete this record
-                    </button>
-                  </div>
-                )}
+                      <div className="expanded-field">
+                        <label>INSTRUCTION</label>
+                        <p>{cprompt}</p>
+                      </div>
+                      {!chosen.browser_resumable && (
+                        <div className="alert alert-info" style={{ marginBottom: '10px' }}>
+                          Browser session closed or ended — historical sessions cannot be reattached directly, but you can start a safe retry in a fresh browser.
+                        </div>
+                      )}
+                      {csummary && (
+                        <div className="record-result">
+                          <Info size={15} />
+                          <span>{csummary}</span>
+                        </div>
+                      )}
+                      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '10px' }}>
+                        <button className="button primary small" onClick={() => handleOpenReport(cid)}>
+                          <ListChecks size={14} /> Open Report
+                        </button>
+                        {isTerminal && (
+                          <button className="button secondary small" onClick={() => handleRetryTask(cid)}>
+                            <RotateCcw size={14} /> Retry Safe Task
+                          </button>
+                        )}
+                        {selectedRecord && (
+                          <button className="button danger-ghost small" onClick={() => removeRecord(cid)}>
+                            <Trash2 size={14} /> Delete Local Record
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )
+                })()}
               </section>
             </>
           )}
@@ -2058,27 +2797,27 @@ function App() {
               <section className="page-heading compact">
                 <div>
                   <div className="eyebrow"><span /> HUMAN-IN-THE-LOOP QUEUE</div>
-                  <h1>Approval queue</h1>
-                  <p>Pending consequential actions waiting for human decision.</p>
+                  <h1>Approval Center</h1>
+                  <p>Pending consequential approvals and manual authentication interventions.</p>
                 </div>
               </section>
 
               <section className="panel list-panel">
-                {activeTask?.status === 'needs_approval' ? (
+                {(activeTask?.status === 'needs_approval' || activeTask?.manual_intervention) ? (
                   <div className="approval-queue" style={{ padding: '20px' }}>
                     <article className="approval-card">
                       <div className="approval-card-top">
                         <span className="approval-mark"><ShieldCheck size={18} /></span>
                         <div className="approval-card-main">
-                          <strong>Active Workspace Session</strong>
+                          <strong>{activeTask.manual_intervention ? 'Manual Verification Required' : 'Consequential Action Approval'}</strong>
                           <small>{activeTask.id}</small>
                         </div>
-                        <StatusPill status="Needs approval" />
+                        <StatusPill status={activeTask.lifecycle_status || activeTask.status} />
                       </div>
                       <div className="approval-detail">
                         <label>TARGET SITE</label>
-                        <a href={cleanUrl(activeTask.url)} target="_blank" rel="noreferrer">
-                          {activeTask.url} <ArrowUpRight size={13} />
+                        <a href={cleanUrl(activeTask.current_url || activeTask.url)} target="_blank" rel="noreferrer">
+                          {activeTask.current_url || activeTask.url} <ArrowUpRight size={13} />
                         </a>
                       </div>
                       <div className="approval-detail">
@@ -2087,11 +2826,11 @@ function App() {
                       </div>
                       <div className="approval-reason">
                         <AlertTriangle size={16} />
-                        <span>{activeTask.pending_approval?.reason || 'Irreversible operation paused.'}</span>
+                        <span>{activeTask.manual_intervention?.reason || activeTask.pending_approval?.reason || 'Action paused for human confirmation.'}</span>
                       </div>
                       <div className="approval-actions">
                         <button className="button primary" onClick={() => setView('workspace')}>
-                          <Monitor size={15} /> Open Live Workspace to Approve
+                          <Monitor size={15} /> Open Live Execution to Respond
                         </button>
                       </div>
                     </article>
@@ -2099,8 +2838,8 @@ function App() {
                 ) : (
                   <div className="empty-state">
                     <div><ShieldCheck size={23} /></div>
-                    <strong>No tasks currently waiting for approval</strong>
-                    <p>When an active agent encounters an irreversible step, it will pause and appear here and in the live workspace.</p>
+                    <strong>No tasks waiting in Approval Center</strong>
+                    <p>Consequential actions or CAPTCHA/MFA pauses will appear here and in Live Execution.</p>
                   </div>
                 )}
               </section>

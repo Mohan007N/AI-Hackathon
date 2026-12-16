@@ -146,6 +146,11 @@ async def health():
         "llm_key_set": bool(settings.GROQ_API_KEY or settings.OPENROUTER_API_KEY),
         "llm_provider": settings.LLM_PROVIDER,
         "groq_model": settings.GROQ_MODEL,
+        "groq_fallback_models": list(getattr(settings, "GROQ_FALLBACK_MODELS", [])),
+        "browser_headless": bool(settings.BROWSER_HEADLESS),
+        "max_steps": int(getattr(settings, "MAX_STEPS", 25)),
+        "manual_auth_timeout_seconds": int(getattr(settings, "MANUAL_AUTH_TIMEOUT_SECONDS", 300)),
+        "approval_timeout_seconds": int(getattr(settings, "APPROVAL_TIMEOUT_SECONDS", 300)),
     }
 
 

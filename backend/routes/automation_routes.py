@@ -30,12 +30,6 @@ router = APIRouter(prefix="/api/automation", tags=["JARVIS Automation Bridge"])
 
 _manager = TaskManager()
 
-# 1x1 transparent PNG placeholder when screenshot is not yet captured
-_BLANK_PNG = (
-    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00"
-    b"\x1f\x15c4\x00\x00\x00\rIDATx\x9cc`\x00\x00\x00\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82"
-)
-
 
 class AutomationStartRequest(BaseModel):
     url: Optional[str] = None
@@ -69,10 +63,15 @@ class UserActionRequest(BaseModel):
     value: Optional[str] = ""
 
 
+class AutomationResumeRequest(BaseModel):
+    pause_request_id: Optional[str] = None
+    clarification_response: Optional[str] = None
+
+
 class AutomationStatusResponse(BaseModel):
     task_id: str
-    status: str       # "started" | "running" | "needs_approval" | "completed" | "not_done" | "failed" | "stopped"
-    lifecycle_status: Optional[str] = None  # "pending" | "running" | "waiting_for_approval" | "completed" | "failed" | "cancelled" | "blocked"
+    status: str       # "started" | "running" | "needs_approval" | "waiting_manual_auth" | "paused" | "completed" | "not_done" | "failed" | "stopped"
+    lifecycle_status: Optional[str] = None  # "pending" | "running" | "waiting_for_approval" | "waiting_for_manual_auth" | "paused" | "completed" | "failed" | "cancelled" | "blocked"
     step: int = 0
     current_action: Optional[str] = None
     current_url: Optional[str] = None
@@ -82,9 +81,17 @@ class AutomationStatusResponse(BaseModel):
     error: Optional[str] = None
     latest_dom: dict[str, Any] = Field(default_factory=dict)
     pending_approval: Optional[dict[str, Any]] = None
+    manual_intervention: Optional[dict[str, Any]] = None
+    paused: bool = False
+    browser_resumable: bool = False
+    current_subgoal: Optional[dict[str, Any]] = None
     downloaded_files: list[Any] = Field(default_factory=list)
     extracted_data: list[Any] = Field(default_factory=list)
     subgoals: list[dict[str, Any]] = Field(default_factory=list)
+    failed_actions: list[dict[str, Any]] = Field(default_factory=list)
+    recovery_actions: list[dict[str, Any]] = Field(default_factory=list)
+    visited_urls: list[str] = Field(default_factory=list)
+    final_report: Optional[dict[str, Any]] = None
     events: list[dict[str, Any]] = Field(default_factory=list)
     has_screenshot: bool = False
     started_at: Optional[str] = None
@@ -152,10 +159,20 @@ async def start_automation_task(body: AutomationStartRequest, background_tasks: 
 
     return AutomationStartResponse(
         task_id=task_id,
-        status="started",
-        message="Agent session started. Connect to events stream or poll status.",
+        status=session.get("status", "started"),
+        message=session.get("message") or "Agent session started. Connect to events stream or poll status.",
         allowed=True,
+        reason=session.get("reason"),
     )
+
+
+@router.get(
+    "/history",
+    summary="List persistent sanitized task execution history and reports",
+)
+async def list_automation_history(limit: int = 100):
+    safe_limit = max(1, min(limit, 500))
+    return {"tasks": _manager.list_history(limit=safe_limit)}
 
 
 # ── 2. Get Live Status ────────────────────────────────────────────────────────
@@ -174,6 +191,10 @@ async def get_task_status(task_id: str):
         )
 
     has_shot = bool(run.get("latest_screenshot_path") and os.path.exists(run["latest_screenshot_path"])) or (run.get("browser") is not None)
+    subgoals_list = run.get("subgoals", []) or (run.get("plan", {}).get("subgoals", []) if isinstance(run.get("plan"), dict) else [])
+    cur_sg_id = run.get("current_subgoal_id")
+    cur_sg = next((sg for sg in subgoals_list if sg.get("id") == cur_sg_id), None) or next((sg for sg in subgoals_list if not sg.get("completed")), None)
+    is_live_browser = bool(run.get("browser") is not None and run.get("browser_resumable", False))
 
     return AutomationStatusResponse(
         task_id=task_id,
@@ -188,9 +209,17 @@ async def get_task_status(task_id: str):
         error=run.get("error"),
         latest_dom=run.get("latest_dom", {}),
         pending_approval=run.get("pending_approval"),
+        manual_intervention=run.get("manual_intervention"),
+        paused=bool(run.get("paused", False)),
+        browser_resumable=is_live_browser,
+        current_subgoal=cur_sg,
         downloaded_files=run.get("downloaded_files", []),
         extracted_data=run.get("extracted_data", []),
-        subgoals=run.get("subgoals", []) or (run.get("plan", {}).get("subgoals", []) if isinstance(run.get("plan"), dict) else []),
+        subgoals=subgoals_list,
+        failed_actions=run.get("failed_actions", []),
+        recovery_actions=run.get("recovery_actions", []),
+        visited_urls=list(run.get("visited_urls") or run.get("_visited_urls") or []),
+        final_report=run.get("final_report") or _manager.build_detailed_report(task_id),
         events=run.get("events", [])[-50:],  # return latest 50 events
         has_screenshot=has_shot,
         started_at=run.get("started_at"),
@@ -245,7 +274,10 @@ async def get_task_screenshot(task_id: str):
 
     data = await _manager.get_screenshot_bytes(task_id)
     if not data:
-        return Response(content=_BLANK_PNG, media_type="image/png")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Screenshot not yet available for this task.",
+        )
 
     return Response(
         content=data,
@@ -351,6 +383,77 @@ async def stop_task(task_id: str):
 
     res = _manager.stop_task(task_id)
     return res
+
+
+@router.post(
+    "/{task_id}/pause",
+    summary="Pause an active agent task at the next safe step boundary while preserving browser session",
+)
+async def pause_task_endpoint(task_id: str):
+    res = _manager.pause_task(task_id)
+    if not res.get("success"):
+        raise HTTPException(
+            status_code=int(res.get("status_code") or status.HTTP_400_BAD_REQUEST),
+            detail=res.get("message", "Unable to pause task."),
+        )
+    return res
+
+
+@router.post(
+    "/{task_id}/resume",
+    summary="Resume a paused or manual-intervention task after verifying page/session state",
+)
+async def resume_task_endpoint(task_id: str, body: Optional[AutomationResumeRequest] = None):
+    req = body or AutomationResumeRequest()
+    res = _manager.resume_task(
+        task_id,
+        pause_request_id=req.pause_request_id,
+        clarification_response=req.clarification_response,
+    )
+    if not res.get("success"):
+        raise HTTPException(
+            status_code=int(res.get("status_code") or status.HTTP_400_BAD_REQUEST),
+            detail=res.get("message", "Unable to resume task."),
+        )
+    return res
+
+
+@router.post(
+    "/{task_id}/retry",
+    summary="Create and start a fresh safe retry task for a finished run (no credential reuse or approval bypass)",
+)
+async def retry_task_endpoint(task_id: str, background_tasks: BackgroundTasks):
+    res = await _manager.retry_safe_task(task_id)
+    if not res.get("success"):
+        raise HTTPException(
+            status_code=int(res.get("status_code") or status.HTTP_400_BAD_REQUEST),
+            detail=res.get("message", "Unable to retry task."),
+        )
+    new_tid = res.get("task_id")
+    if res.get("allowed") and new_tid:
+        background_tasks.add_task(_manager.execute, new_tid)
+    return res
+
+
+@router.get(
+    "/{task_id}/report",
+    summary="Get truthful structured task execution report as JSON or Markdown",
+)
+async def get_task_report_endpoint(task_id: str, format: str = "json"):
+    report = _manager.build_detailed_report(task_id)
+    if not report:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Report for task '{task_id}' not found.",
+        )
+    if format.lower() in {"md", "markdown"}:
+        md_text = _manager.render_report_markdown(report)
+        return Response(
+            content=md_text,
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="jarvis_report_{task_id}.md"'},
+        )
+    return report
 
 
 # ── 7. Download Task Artifact (Downloads) ──────────────────────────────────────

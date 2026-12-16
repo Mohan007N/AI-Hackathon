@@ -12,6 +12,8 @@ Security contract:
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import inspect
 import logging
 import os
 import re
@@ -95,9 +97,37 @@ class BrowserService:
             self._playwright = None
         logger.info("Browser closed.")
 
+    def is_alive(self) -> bool:
+        """Check whether browser and active page are open and responsive."""
+        try:
+            if self._browser is None or self._page is None:
+                return False
+            closed_fn = getattr(self._page, "is_closed", None)
+            if callable(closed_fn):
+                res = closed_fn()
+                if inspect.iscoroutine(res):
+                    res.close()
+                    return True
+                return res is not True
+            return True
+        except Exception:
+            return False
+
     def _require_page(self):
         if not self._page:
             raise BrowserServiceError("Browser not started. Call start() first.")
+        try:
+            closed_fn = getattr(self._page, "is_closed", None)
+            if callable(closed_fn):
+                res = closed_fn()
+                if inspect.iscoroutine(res):
+                    res.close()
+                elif res is True:
+                    raise BrowserServiceError("Browser page closed or crashed.")
+        except BrowserServiceError:
+            raise
+        except Exception:
+            pass
 
     @property
     def page(self):
@@ -158,7 +188,14 @@ class BrowserService:
             raise BrowserServiceError(f"Navigation blocked by URL security policy: {pre_check.reason}")
 
         try:
-            response = await self._page.goto(url_clean, wait_until="domcontentloaded")
+            try:
+                response = await self._page.goto(url_clean, wait_until="domcontentloaded")
+            except Exception as nav_err:
+                if "timeout" in str(nav_err).lower():
+                    logger.warning("Navigation domcontentloaded timed out on %s; retrying with commit.", url_clean)
+                    response = await self._page.goto(url_clean, wait_until="commit", timeout=min(settings.BROWSER_TIMEOUT_MS, 20000))
+                else:
+                    raise
             # Wait briefly for client-side JavaScript redirect or network to settle
             try:
                 await self._page.wait_for_load_state("networkidle", timeout=3000)
@@ -267,7 +304,7 @@ class BrowserService:
 
         # 1. Fill Username (accessible labels, role, placeholder, explicit attributes — never generic text inputs)
         filled_user = False
-        for user_label in ["Username", "User ID", "Roll Number", "Student ID", "Email", "Login ID", "Enrollment Number"]:
+        for user_label in ["Username", "User ID", "Roll Number", "Student ID", "Email", "Account", "Login ID", "Enrollment Number"]:
             try:
                 field = self._page.get_by_label(re.compile(user_label, re.I))
                 if await field.count() > 0:
@@ -280,17 +317,23 @@ class BrowserService:
         if not filled_user:
             u_selectors = username_selectors or [
                 'input[autocomplete="username"]',
+                'input[autocomplete="email"]',
+                'input[type="email"]',
                 'input[name*="user" i]',
                 'input[name*="email" i]',
                 'input[name*="login" i]',
+                'input[name*="account" i]',
                 'input[id*="user" i]',
                 'input[id*="roll" i]',
                 'input[id*="email" i]',
                 'input[id*="login" i]',
+                'input[aria-label*="user" i]',
+                'input[aria-label*="email" i]',
                 'input[placeholder*="user" i]',
                 'input[placeholder*="roll" i]',
                 'input[placeholder*="email" i]',
                 'input[placeholder*="student" i]',
+                'input[placeholder*="account" i]',
             ]
             filled_user = await self._try_fill(u_selectors, username)
 
@@ -354,10 +397,57 @@ class BrowserService:
             pass
 
         await asyncio.sleep(0.5)
+        # Revalidate any post-login cross-domain redirect safely
+        try:
+            from services.url_validator import URLValidator
+            redir_res = URLValidator().validate_redirect(portal_url, self._page.url)
+            if redir_res.status == "blocked":
+                logger.error("Blocked unsafe post-login redirect to %s: %s", self._page.url, redir_res.reason)
+                return False
+        except Exception:
+            pass
         # Verify actual authentication success (not error banner and not stuck on login form)
         authenticated = await self.is_authenticated()
         logger.info("Login verification on %s: authenticated=%s", portal_url, authenticated)
         return authenticated
+
+    async def detect_manual_auth_challenge(self) -> Optional[str]:
+        """
+        Detect CAPTCHA, anti-bot gates, or MFA/OTP verification screens.
+        JARVIS never attempts to solve or bypass challenges; instead it reports cleanly.
+        """
+        self._require_page()
+        try:
+            text = (await self.get_page_text()).lower()
+            challenge_terms = [
+                (
+                    "recaptcha / anti-bot challenge",
+                    r"i['’]?m not a robot|verify (?:that )?you(?:'re| are) human|prove you(?:'re| are) human|human verification required|complete (?:the )?(?:security )?captcha|solve (?:the )?captcha|captcha verification|unusual traffic from your computer|enter (?:the )?characters (?:shown|below|you see)",
+                ),
+                (
+                    "cloudflare / turnstile verification",
+                    r"checking your browser before accessing|just a moment.*cloudflare|attention required.*cloudflare",
+                ),
+                (
+                    "multi-factor / OTP authentication",
+                    r"enter (?:the )?(?:6[- ]digit )?(?:verification code|one[- ]time password|otp|authenticator code|2fa code)|two[- ]factor authentication required",
+                ),
+            ]
+            for label, pat in challenge_terms:
+                if re.search(pat, text, re.I):
+                    return f"Manual verification required ({label}). Automation cannot bypass security gates."
+
+            # Inspect iframes or widget containers commonly used by CAPTCHA providers
+            has_captcha_widget = await self._page.evaluate(
+                """() => Boolean(
+                    document.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="challenges.cloudflare.com"], .g-recaptcha, .h-captcha, .cf-turnstile')
+                )"""
+            )
+            if has_captcha_widget:
+                return "Manual verification required (CAPTCHA widget detected on page). Automation cannot solve CAPTCHAs."
+        except Exception:
+            pass
+        return None
 
     async def is_authenticated(self) -> bool:
         """
@@ -372,9 +462,11 @@ class BrowserService:
             text = (await self.get_page_text()).lower()
             error_keywords = [
                 "invalid credentials", "invalid username or password",
-                "incorrect password", "wrong password", "login failed",
+                "invalid username", "incorrect username",
+                "incorrect password", "wrong password", "wrong credentials",
+                "login failed", "sign in failed", "could not sign in",
                 "authentication failed", "user not found", "access denied",
-                "bad credentials"
+                "bad credentials", "account locked", "too many failed attempts",
             ]
             if any(k in text for k in error_keywords):
                 logger.warning("Authentication failed: error banner detected on page")
@@ -482,6 +574,47 @@ class BrowserService:
                 return await self._page.content()
             except Exception:
                 return ""
+
+    async def get_security_scan_text(self) -> str:
+        """
+        Return visible text plus hidden element text / comments / ARIA labels
+        so indirect prompt injections hidden via CSS or DOM attributes are inspected.
+        """
+        visible = await self.get_page_text()
+        try:
+            hidden_extras = await self._page.evaluate(
+                """() => {
+                    const out = [];
+                    const add = (s) => {
+                        const clean = String(s || '').trim().replace(/\\s+/g, ' ');
+                        if (clean && clean.length >= 6) out.push(clean.slice(0, 500));
+                    };
+                    // Hidden elements (display:none, visibility:hidden, opacity:0, [hidden], sr-only)
+                    document.querySelectorAll('body *:not(script):not(style):not(noscript)').forEach(el => {
+                        if (out.length >= 60) return;
+                        const st = window.getComputedStyle(el);
+                        const hidden = el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true' ||
+                            st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0;
+                        if (hidden && el.childElementCount === 0) add(el.textContent);
+                        ['aria-label', 'title', 'placeholder'].forEach(attr => {
+                            const v = el.getAttribute(attr);
+                            if (v && v.length >= 12) add(v);
+                        });
+                    });
+                    // HTML comments in body
+                    const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_COMMENT);
+                    let node;
+                    while ((node = walker.nextNode()) && out.length < 75) {
+                        add(node.nodeValue);
+                    }
+                    return out.join('\\n');
+                }"""
+            )
+            if hidden_extras:
+                return f"{visible}\n\n[HIDDEN_DOM_CONTENT]\n{hidden_extras}"
+        except Exception:
+            pass
+        return visible
 
     async def get_interactive_elements(self) -> dict[str, list[str]]:
         """
@@ -667,6 +800,21 @@ class BrowserService:
                             const href = tag === 'a' ? (el.getAttribute('href') || '') : '';
                             const inModal = Boolean(el.closest && el.closest('dialog[open], [role="dialog"], [aria-modal="true"]'));
                             const parentCtx = getParentContext(el);
+                            let rectObj = null;
+                            let inViewport = true;
+                            let viewportZone = inModal ? 'modal' : 'main';
+                            try {
+                                const r = el.getBoundingClientRect();
+                                const vh = window.innerHeight || 900;
+                                const vw = window.innerWidth || 1400;
+                                rectObj = { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) };
+                                inViewport = r.bottom > 0 && r.right > 0 && r.top < vh && r.left < vw;
+                                if (!inModal) {
+                                    if (r.top < 110) viewportZone = 'header';
+                                    else if (r.left < 240 && r.width < 320 && r.height > 120) viewportZone = 'sidebar';
+                                    else if (r.top > vh - 90) viewportZone = 'footer';
+                                }
+                            } catch (e) {}
 
                             const item = {
                                 id: eid,
@@ -680,8 +828,11 @@ class BrowserService:
                                 type: type,
                                 parent_context: parentCtx,
                                 in_modal: inModal,
+                                in_viewport: inViewport,
+                                viewport_zone: viewportZone,
                                 disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
                             };
+                            if (rectObj) item.rect = rectObj;
                             if (href) item.href = href.slice(0, 180);
                             if (tag === 'select') {
                                 item.options = Array.from(el.options || []).slice(0, 14).map(o => (o.text || o.value || '').trim()).filter(Boolean);
@@ -725,6 +876,15 @@ class BrowserService:
 
                     clearOldIds(document);
                     inspectRoot(document, false, '');
+                    const labelCounts = {};
+                    items.forEach(it => {
+                        const key = ((it.text || it.label || it.aria_label || it.placeholder || '').trim().toLowerCase());
+                        if (key) labelCounts[key] = (labelCounts[key] || 0) + 1;
+                    });
+                    items.forEach(it => {
+                        const key = ((it.text || it.label || it.aria_label || it.placeholder || '').trim().toLowerCase());
+                        if (key && labelCounts[key] > 1) it.duplicate_count = labelCounts[key];
+                    });
                     return { elements: items, modals: modals, forms: forms };
                 }"""
             )
@@ -755,9 +915,15 @@ class BrowserService:
             "frames_count": frames_count,
         }
 
-    async def extract_table(self) -> list[list[list[str]]]:
-        """Extract all tables on page (Section 6 general action support)."""
-        return await self.extract_tables()
+    async def extract_table(self, target: Optional[str] = None) -> list[list[list[str]]]:
+        """Extract all tables on page (optionally filtering by target keyword)."""
+        tables = await self.extract_tables()
+        if target and target.strip():
+            q = target.strip().lower()
+            matched = [t for t in tables if any(q in " ".join(r).lower() for r in t)]
+            if matched:
+                return matched
+        return tables
 
     async def extract_links(self) -> list[dict[str, str]]:
         """Extract visible links and href destinations on page (Section 6 general action support)."""
@@ -854,8 +1020,14 @@ class BrowserService:
                     except Exception:
                         pass
                     return True
-                logger.warning("Element '%s' is missing, stale, or disabled on current DOM.", desc)
-                return False
+                meta = self._element_registry.get(desc) or {}
+                fallback_desc = (meta.get("text") or meta.get("aria_label") or meta.get("label") or "").strip()
+                if fallback_desc and fallback_desc != desc:
+                    logger.info("Stale/hidden '%s' recovering semantically via '%s'", desc, fallback_desc)
+                    desc = fallback_desc
+                else:
+                    logger.warning("Element '%s' is missing, stale, or disabled on current DOM.", desc)
+                    return False
             except Exception as eid_err:
                 logger.debug("Direct click by element_id '%s' failed: %s", desc, eid_err)
                 return False
@@ -970,8 +1142,14 @@ class BrowserService:
                 loc = await self._locate_agent_id(target)
                 if loc is not None and await loc.is_visible() and await loc.is_enabled():
                     return await _fill_or_select(loc)
-                logger.warning("Target element '%s' missing, stale, or disabled for fill.", target)
-                return False
+                meta = self._element_registry.get(target) or {}
+                fallback_tgt = (meta.get("placeholder") or meta.get("aria_label") or meta.get("label") or meta.get("name") or meta.get("text") or "").strip()
+                if fallback_tgt and fallback_tgt != target:
+                    logger.info("Stale/hidden input '%s' recovering semantically via '%s'", target, fallback_tgt)
+                    target = fallback_tgt
+                else:
+                    logger.warning("Target element '%s' missing, stale, or disabled for fill.", target)
+                    return False
             except Exception as eid_err:
                 logger.debug("Direct fill by element_id '%s' failed: %s", target, eid_err)
                 return False
@@ -1087,34 +1265,77 @@ class BrowserService:
         except Exception:
             pass
 
-    async def download_file(self, link_text: str, timeout_ms: int = 15000) -> Optional[dict[str, Any]]:
-        """Click a download link or button and save the resulting file."""
+    async def download_file(
+        self,
+        link_text: str,
+        timeout_ms: int = 15000,
+        task_id: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """
+        Click a download link or button, isolate saved artifacts inside per-task downloads folder,
+        sanitize filenames against traversal, deduplicate collisions, and verify nonzero size.
+        """
         self._require_page()
         try:
             async with self._page.expect_download(timeout=timeout_ms) as download_info:
                 clicked = await self.click_element(link_text)
                 if not clicked:
-                    # Try text locator directly
                     lnk = self._page.get_by_text(re.compile(re.escape(link_text), re.I))
                     if await lnk.count() > 0:
                         await lnk.first.click()
 
             download = await download_info.value
-            filename = download.suggested_filename or "downloaded_file.pdf"
-            downloads_dir = Path("downloads")
+            raw_name = (download.suggested_filename or "downloaded_file.pdf").replace("\\", "/")
+            base_name = os.path.basename(raw_name)
+            safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", base_name).lstrip(".")
+            if not safe_name or ".." in base_name:
+                safe_name = "downloaded_file.pdf"
+            safe_name = safe_name[:120]
+
+            root_dir = Path("downloads").resolve()
+            if task_id:
+                safe_task = re.sub(r"[^A-Za-z0-9_-]", "", str(task_id))[:64] or "shared"
+                downloads_dir = (root_dir / safe_task).resolve()
+            else:
+                downloads_dir = root_dir
+
+            if downloads_dir != root_dir and root_dir not in downloads_dir.parents:
+                raise BrowserServiceError("Unsafe download directory blocked.")
+
             downloads_dir.mkdir(parents=True, exist_ok=True)
-            target_path = downloads_dir / filename
+            candidate = (downloads_dir / safe_name).resolve()
+            # Collision handling for duplicate filenames within same task folder
+            if candidate.exists():
+                stem = Path(safe_name).stem
+                suffix = Path(safe_name).suffix
+                counter = 1
+                while candidate.exists() and counter < 1000:
+                    candidate = (downloads_dir / f"{stem}_{counter}{suffix}").resolve()
+                    counter += 1
+
+            if candidate.parent != downloads_dir:
+                raise BrowserServiceError("Download path traversal detected and blocked.")
+
             try:
-                await download.save_as(str(target_path.resolve()))
-                final_path = str(target_path.resolve())
+                await download.save_as(str(candidate))
+                final_path = str(candidate)
             except Exception:
                 temp_path = await download.path()
                 final_path = str(temp_path) if temp_path else ""
-            size = os.path.getsize(final_path) if final_path and os.path.exists(final_path) else 0
 
-            logger.info("File downloaded successfully: %s (%d bytes)", filename, size)
+            if not final_path or not os.path.isfile(final_path):
+                logger.error("Download failed: saved file missing for '%s'", link_text)
+                return None
+
+            size = os.path.getsize(final_path)
+            if size <= 0:
+                logger.error("Download verification rejected 0-byte empty file: %s", final_path)
+                return None
+
+            saved_name = Path(final_path).name
+            logger.info("File downloaded successfully: %s (%d bytes)", saved_name, size)
             return {
-                "filename": filename,
+                "filename": saved_name,
                 "path": final_path,
                 "size_bytes": size,
             }
@@ -1178,3 +1399,10 @@ class BrowserService:
         except Exception as exc:
             logger.debug("Screenshot capture bytes failed: %s", exc)
             return None
+
+    async def compute_visual_signature(self) -> Optional[str]:
+        """Return a short hash of current viewport screenshot bytes to detect visual DOM changes cheaply."""
+        png_bytes = await self.take_screenshot_bytes()
+        if not png_bytes:
+            return None
+        return hashlib.sha256(png_bytes).hexdigest()[:16]

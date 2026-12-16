@@ -10,13 +10,20 @@ from pydantic import BaseModel, Field
 
 
 class SubGoal(BaseModel):
-    """Structured milestone subgoal for multi-goal checklist tracking (Issue D)."""
+    """Structured milestone subgoal with dependencies, evidence, and retry tracking."""
     id: str = Field(..., description="Unique subgoal ID, e.g. 'subgoal_1'")
     description: str = Field(..., description="Description of the subgoal")
+    dependencies: list[str] = Field(default_factory=list, description="Prerequisite subgoal IDs")
+    expected_output: Optional[str] = Field(None, description="Expected deliverable or evidence")
     required: bool = Field(True, description="Whether this subgoal is mandatory for task completion")
     completed: bool = Field(False, description="Whether this subgoal has been verified as accomplished")
-    status: str = Field("pending", description="Subgoal status: pending, in_progress, completed, failed")
+    status: str = Field("pending", description="Subgoal status: pending, in_progress, completed, failed, blocked")
     verification_evidence: Optional[str] = Field(None, description="Evidence confirming completion")
+    retry_count: int = Field(0, description="Number of safe recovery retries attempted for this subgoal")
+
+    @property
+    def evidence(self) -> Optional[str]:
+        return self.verification_evidence
 
 
 class TaskPlan(BaseModel):

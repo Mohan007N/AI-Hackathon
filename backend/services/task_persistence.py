@@ -38,8 +38,12 @@ class TaskPersistence:
 
     def _get_connection(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout = 5000")
+        except Exception:
+            pass
         return conn
 
     def _init_db(self) -> None:
@@ -83,11 +87,23 @@ class TaskPersistence:
                 conn.close()
 
     def save_run(self, run_id: str, data: dict[str, Any]) -> None:
-        """Persist or update a task run."""
-        # Sanitize non-serializable objects (browser, asyncio.Event, etc.)
+        """Persist or update a task run while strictly stripping secrets, cookies, and live handles."""
+        excluded_keys = {
+            "browser",
+            "_approval_event",
+            "_pause_event",
+            "_manual_auth_event",
+            "_username",
+            "_password",
+            "password",
+            "username",
+            "cookies",
+            "auth_token",
+            "session_token",
+        }
         sanitized = {}
         for k, v in data.items():
-            if k in {"browser", "_approval_event"}:
+            if k in excluded_keys:
                 continue
             if isinstance(v, set):
                 sanitized[k] = list(v)
@@ -130,7 +146,7 @@ class TaskPersistence:
                 conn.close()
 
     def load_all_runs(self) -> dict[str, dict[str, Any]]:
-        """Load all saved task runs from database on startup."""
+        """Load all saved task runs from database on startup cleanly without faking active browsers."""
         runs: dict[str, dict[str, Any]] = {}
         with _DB_LOCK:
             conn = self._get_connection()
@@ -140,8 +156,29 @@ class TaskPersistence:
                 for row in cursor.fetchall():
                     try:
                         data = json.loads(row["data_json"])
+                        # Ensure secrets never enter loaded state even from legacy rows
+                        for secret_k in ("_username", "_password", "username", "password", "cookies"):
+                            data.pop(secret_k, None)
                         if isinstance(data.get("_approved_actions"), list):
                             data["_approved_actions"] = set(data["_approved_actions"])
+                        # Interrupted non-terminal tasks from a previous server process cannot resume destroyed browsers
+                        if str(data.get("status") or "").lower() in {
+                            "started", "running", "paused", "waiting_manual_auth", "waiting_clarification"
+                        }:
+                            msg = "Session interrupted by backend restart — cannot resume live browser session after restart."
+                            data["status"] = "failed"
+                            data["lifecycle_status"] = "failed"
+                            data["result_status"] = "not_done"
+                            data["pending_approval"] = None
+                            data["manual_intervention"] = None
+                            data["paused"] = False
+                            if not data.get("result_summary"):
+                                data["result_summary"] = msg
+                            if not data.get("error"):
+                                data["error"] = msg
+                        elif str(data.get("status") or "").lower() == "needs_approval":
+                            data["lifecycle_status"] = data.get("lifecycle_status") or "waiting_for_approval"
+                        data["browser_resumable"] = False
                         runs[row["run_id"]] = data
                     except Exception:
                         pass
@@ -150,6 +187,51 @@ class TaskPersistence:
             finally:
                 conn.close()
         return runs
+
+    def list_runs(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Return recent sanitized task run summaries ordered newest first."""
+        with _DB_LOCK:
+            conn = self._get_connection()
+            try:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT run_id, data_json, created_at, updated_at FROM task_runs ORDER BY updated_at DESC LIMIT ?",
+                    (max(1, min(limit, 500)),),
+                )
+                out = []
+                for row in cursor.fetchall():
+                    try:
+                        d = json.loads(row["data_json"])
+                        out.append({
+                            "run_id": row["run_id"],
+                            "task_id": d.get("task_id") or row["run_id"],
+                            "website_url": d.get("website_url") or d.get("portal_url") or "",
+                            "current_url": d.get("current_url") or d.get("website_url") or "",
+                            "task_request": d.get("task_request") or "",
+                            "status": d.get("status") or "unknown",
+                            "lifecycle_status": d.get("lifecycle_status") or d.get("status") or "unknown",
+                            "result_status": d.get("result_status"),
+                            "result_summary": d.get("result_summary"),
+                            "error": d.get("error"),
+                            "step": d.get("step", 0),
+                            "subgoals": d.get("subgoals") or [],
+                            "downloaded_files": d.get("downloaded_files") or [],
+                            "extracted_data": d.get("extracted_data") or [],
+                            "visited_urls": d.get("_visited_urls") or [],
+                            "failed_actions": d.get("failed_actions") or [],
+                            "recovery_actions": d.get("recovery_actions") or [],
+                            "report": d.get("final_report"),
+                            "started_at": d.get("started_at") or row["created_at"],
+                            "updated_at": d.get("updated_at") or row["updated_at"],
+                        })
+                    except Exception:
+                        continue
+                return out
+            except Exception as exc:
+                logger.error("Failed to list runs: %s", exc)
+                return []
+            finally:
+                conn.close()
 
     def save_approval_request(
         self,

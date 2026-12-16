@@ -371,7 +371,10 @@ async def test_req_21_action_history_context_to_llm():
         previous_actions=history,
     )
     assert isinstance(decision, StepActionDecision)
-    assert decision.action_type in {"inspect_page", "extract_text", "verify", "report", "click"}
+    assert decision.action_type in {
+        "inspect_page", "extract_text", "extract_table", "extract_page_information",
+        "verify", "report", "click",
+    }
 
 
 # ── Req 24: Configurable MAX_STEPS and Loop Detection ─────────────────────────

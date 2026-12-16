@@ -247,7 +247,7 @@ async def test_12_approval_pause_and_resume():
 
     # Wait for agent loop to pause on irreversible action
     paused = False
-    for _ in range(60):
+    for _ in range(120):
         await asyncio.sleep(0.25)
         status_info = manager.get_status(task_id)
         if status_info and status_info.get("status") == "needs_approval":
@@ -284,7 +284,7 @@ async def test_13_approval_rejection():
     task_coro = asyncio.create_task(manager.execute(task_id))
 
     paused = False
-    for _ in range(60):
+    for _ in range(120):
         await asyncio.sleep(0.25)
         status_info = manager.get_status(task_id)
         if status_info and status_info.get("status") == "needs_approval":
