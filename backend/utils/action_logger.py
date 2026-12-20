@@ -77,8 +77,10 @@ def log_action(
         "result": result,
     }
 
-    # Remove None values to keep logs compact
+    # Remove None values and recursively redact secrets before writing logs
+    from utils.redaction import redact_sensitive
     entry = {k: v for k, v in entry.items() if v is not None or k in {"step", "action", "t"}}
+    entry = redact_sensitive(entry)
 
     lock = _get_lock(run_id)
     with lock:

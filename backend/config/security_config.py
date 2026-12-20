@@ -25,15 +25,19 @@ class SecurityConfig:
         "college-portal.example.com",
         "drbexams.net",
         "www.drbexams.net",
-        "172.16.37.58",
+    ]
+    LOCAL_DEV_DOMAINS: list[str] = [
         "localhost",
         "127.0.0.1",
     ]
 
     @classmethod
     def get_trusted_domains(cls) -> list[str]:
-        """Return list of trusted domains derived from PORTAL_URL and env."""
+        """Return list of trusted domains derived from PORTAL_URL, env, and dev loopback allowlist."""
         domains = list(cls.TRUSTED_DOMAINS)
+        app_env = os.getenv("APP_ENV", getattr(settings, "APP_ENV", "development")).lower()
+        if app_env != "production":
+            domains.extend(cls.LOCAL_DEV_DOMAINS)
 
         # Check current env and settings for portal URL dynamically
         for portal_cand in [

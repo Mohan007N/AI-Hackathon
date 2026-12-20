@@ -8,10 +8,13 @@ only; it must NEVER replace the official confirm.py result.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import logging
 from pathlib import Path
 from typing import Optional
+
+from config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -109,8 +112,20 @@ class ApprovalService:
             run_id,
         )
 
+        timeout_sec = max(1, int(getattr(settings, "APPROVAL_CONFIRM_TIMEOUT_SECONDS", 30)))
         try:
-            result: bool = confirm(action_description, base_url, run_id)
+            result: bool = await asyncio.wait_for(
+                asyncio.to_thread(confirm, action_description, base_url, run_id),
+                timeout=timeout_sec,
+            )
+        except asyncio.TimeoutError:
+            logger.error("confirm() timed out after %ds for '%s'", timeout_sec, action_description)
+            return {
+                "approved": False,
+                "action_description": action_description,
+                "source": "official_confirm",
+                "message": f"confirm() timed out after {timeout_sec}s (fail-closed).",
+            }
         except Exception as exc:
             logger.error("confirm() raised an exception: %s", exc, exc_info=True)
             return {

@@ -16,18 +16,19 @@ import sys
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
-from fastapi import FastAPI, Request, status
+from fastapi import Depends, FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from config import settings
+from routes.auth_routes import router as auth_router
 from routes.task_routes import router as task_router
 from routes.agent_routes import router as agent_router
 from routes.approval_routes import router as approval_router
 from routes.report_routes import router as report_router
 from routes.security_routes import router as security_router
 from routes.automation_routes import router as automation_router
-from routes.test_portal_routes import router as test_portal_router
+from services.auth_service import require_auth
 
 # ── Logging ────────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -69,38 +70,56 @@ app = FastAPI(
 )
 
 # ── CORS ───────────────────────────────────────────────────────────────────────
-_cors_origins = [
-    settings.FRONTEND_URL,
-    "http://localhost:3000",
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-    "http://localhost:5174",
-    "http://127.0.0.1:5174",
-]
+_cors_origins: list[str] = []
+if settings.FRONTEND_URL:
+    _cors_origins.append(settings.FRONTEND_URL.strip().rstrip("/"))
+if str(settings.APP_ENV).lower() != "production":
+    _cors_origins.extend([
+        "http://localhost:3000",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:5174",
+        "http://127.0.0.1:5174",
+    ])
 if getattr(settings, "CORS_ORIGINS", ""):
-    _cors_origins.extend([o.strip() for o in settings.CORS_ORIGINS.split(",") if o.strip()])
+    _cors_origins.extend([o.strip().rstrip("/") for o in settings.CORS_ORIGINS.split(",") if o.strip()])
+_cors_origins = list(dict.fromkeys(_cors_origins))
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_cors_origins,
-    allow_origin_regex=r"^https://.*\.vercel\.app$",
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+_cors_kwargs: dict = {
+    "allow_origins": _cors_origins,
+    "allow_credentials": True,
+    "allow_methods": ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    "allow_headers": ["Authorization", "Content-Type", "Accept"],
+}
+if getattr(settings, "CORS_ALLOW_VERCEL_PREVIEW", False):
+    _cors_kwargs["allow_origin_regex"] = r"^https://[a-z0-9-]+-?[a-z0-9-]*\.vercel\.app$"
+
+app.add_middleware(CORSMiddleware, **_cors_kwargs)
 
 # ── Routers ────────────────────────────────────────────────────────────────────
+app.include_router(auth_router)
 app.include_router(task_router)
 app.include_router(agent_router)
 app.include_router(approval_router)
 app.include_router(report_router)
 app.include_router(security_router)
 app.include_router(automation_router)
-app.include_router(test_portal_router)
+if getattr(settings, "ENABLE_TEST_PORTAL", False):
+    from routes.test_portal_routes import router as test_portal_router
+    app.include_router(test_portal_router)
+else:
+    logger.info("Test portal routes disabled (ENABLE_TEST_PORTAL=false).")
 
-# Direct root alias for standalone ML predictor
+# Direct root alias for standalone ML predictor (authenticated)
 from routes.security_routes import predict_prompt_security
-app.add_api_route("/predict", predict_prompt_security, methods=["POST"], tags=["Security"], summary="Predict prompt safety alias")
+app.add_api_route(
+    "/predict",
+    predict_prompt_security,
+    methods=["POST"],
+    tags=["Security"],
+    summary="Predict prompt safety alias",
+    dependencies=[Depends(require_auth)],
+)
 
 
 # ── Global exception handler ───────────────────────────────────────────────────
@@ -156,7 +175,7 @@ async def health():
 
 @app.get("/api/llm/diagnostic", tags=["Meta"], summary="Verify Groq LLM connectivity without exposing key")
 @app.get("/health/llm", tags=["Meta"], summary="LLM connectivity diagnostic alias")
-async def llm_diagnostic():
+async def llm_diagnostic(_user: dict = Depends(require_auth)):
     from services.llm_service import LLMService
     llm = LLMService()
     return await llm.check_connectivity()
@@ -166,6 +185,7 @@ async def llm_diagnostic():
 if __name__ == "__main__":
     import os
     import uvicorn
+    host = os.environ.get("HOST", getattr(settings, "HOST", "127.0.0.1"))
     port = int(os.environ.get("PORT", getattr(settings, "PORT", 8000)))
-    uvicorn.run("main:app", host="0.0.0.0", port=port)
+    uvicorn.run("main:app", host=host, port=port)
 

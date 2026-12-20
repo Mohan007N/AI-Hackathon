@@ -15,10 +15,55 @@ from pathlib import Path
 from typing import Any, Optional
 
 from config import settings
+from utils.redaction import redact_sensitive
 
 logger = logging.getLogger(__name__)
 
 _DB_LOCK = threading.Lock()
+
+# Explicit allowlist of run fields permitted in SQLite persistence (data minimization)
+PERSISTED_RUN_FIELDS: frozenset[str] = frozenset({
+    "run_id",
+    "task_id",
+    "owner_id",
+    "portal_url",
+    "website_url",
+    "task_request",
+    "user_approved",
+    "status",
+    "lifecycle_status",
+    "step",
+    "current_action",
+    "current_url",
+    "current_title",
+    "result_status",
+    "result_summary",
+    "verified",
+    "verification_evidence",
+    "error",
+    "plan",
+    "subgoals",
+    "current_subgoal_id",
+    "actions_history",
+    "failed_actions",
+    "recovery_actions",
+    "extracted_data",
+    "events",
+    "downloaded_files",
+    "pending_approval",
+    "manual_intervention",
+    "paused",
+    "browser_resumable",
+    "latest_screenshot_path",
+    "latest_dom",
+    "last_decision",
+    "final_report",
+    "security_validation",
+    "visited_urls",
+    "_visited_urls",
+    "started_at",
+    "updated_at",
+})
 
 
 class TaskPersistence:
@@ -87,28 +132,20 @@ class TaskPersistence:
                 conn.close()
 
     def save_run(self, run_id: str, data: dict[str, Any]) -> None:
-        """Persist or update a task run while strictly stripping secrets, cookies, and live handles."""
-        excluded_keys = {
-            "browser",
-            "_approval_event",
-            "_pause_event",
-            "_manual_auth_event",
-            "_username",
-            "_password",
-            "password",
-            "username",
-            "cookies",
-            "auth_token",
-            "session_token",
-        }
-        sanitized = {}
-        for k, v in data.items():
-            if k in excluded_keys:
-                continue
-            if isinstance(v, set):
-                sanitized[k] = list(v)
-            else:
-                sanitized[k] = v
+        """Persist or update a task run using an explicit allowlist and recursive secret redaction."""
+        extra_secrets: set[str] = set()
+        for sk in ("_username", "_password", "password", "username"):
+            val = data.get(sk)
+            if isinstance(val, str) and len(val) >= 4:
+                extra_secrets.add(val)
+
+        filtered: dict[str, Any] = {}
+        for k in PERSISTED_RUN_FIELDS:
+            if k in data:
+                v = data[k]
+                filtered[k] = list(v) if isinstance(v, set) else v
+
+        sanitized = redact_sensitive(filtered, extra_secrets=extra_secrets or None)
 
         try:
             data_json = json.dumps(sanitized, default=str)
@@ -117,12 +154,12 @@ class TaskPersistence:
             data_json = "{}"
 
         now = datetime.now(tz=timezone.utc).isoformat()
-        status = data.get("status", "pending")
-        task_id = data.get("task_id")
-        result_status = data.get("result_status")
-        result_summary = data.get("result_summary")
-        error = data.get("error")
-        created_at = data.get("started_at") or now
+        status = sanitized.get("status", "pending")
+        task_id = sanitized.get("task_id")
+        result_status = sanitized.get("result_status")
+        result_summary = sanitized.get("result_summary")
+        error = sanitized.get("error")
+        created_at = sanitized.get("started_at") or now
 
         with _DB_LOCK:
             conn = self._get_connection()
@@ -155,10 +192,14 @@ class TaskPersistence:
                 cursor.execute("SELECT run_id, data_json FROM task_runs")
                 for row in cursor.fetchall():
                     try:
-                        data = json.loads(row["data_json"])
+                        data = redact_sensitive(json.loads(row["data_json"]))
+                        if not isinstance(data, dict):
+                            continue
                         # Ensure secrets never enter loaded state even from legacy rows
                         for secret_k in ("_username", "_password", "username", "password", "cookies"):
                             data.pop(secret_k, None)
+                        data.setdefault("verified", bool(data.get("verified", False)))
+                        data.setdefault("verification_evidence", data.get("verification_evidence"))
                         if isinstance(data.get("_approved_actions"), list):
                             data["_approved_actions"] = set(data["_approved_actions"])
                         # Interrupted non-terminal tasks from a previous server process cannot resume destroyed browsers
@@ -188,23 +229,28 @@ class TaskPersistence:
                 conn.close()
         return runs
 
-    def list_runs(self, limit: int = 100) -> list[dict[str, Any]]:
-        """Return recent sanitized task run summaries ordered newest first."""
+    def list_runs(self, limit: int = 100, owner_id: Optional[str] = None) -> list[dict[str, Any]]:
+        """Return recent sanitized task run summaries ordered newest first, scoped strictly to owner_id when provided."""
         with _DB_LOCK:
             conn = self._get_connection()
             try:
                 cursor = conn.cursor()
                 cursor.execute(
                     "SELECT run_id, data_json, created_at, updated_at FROM task_runs ORDER BY updated_at DESC LIMIT ?",
-                    (max(1, min(limit, 500)),),
+                    (max(1, min(limit * 3 if owner_id else limit, 1500)),),
                 )
                 out = []
                 for row in cursor.fetchall():
                     try:
-                        d = json.loads(row["data_json"])
+                        d = redact_sensitive(json.loads(row["data_json"]))
+                        if not isinstance(d, dict):
+                            continue
+                        if owner_id is not None and str(d.get("owner_id") or "") != str(owner_id):
+                            continue
                         out.append({
                             "run_id": row["run_id"],
                             "task_id": d.get("task_id") or row["run_id"],
+                            "owner_id": d.get("owner_id"),
                             "website_url": d.get("website_url") or d.get("portal_url") or "",
                             "current_url": d.get("current_url") or d.get("website_url") or "",
                             "task_request": d.get("task_request") or "",
@@ -212,18 +258,22 @@ class TaskPersistence:
                             "lifecycle_status": d.get("lifecycle_status") or d.get("status") or "unknown",
                             "result_status": d.get("result_status"),
                             "result_summary": d.get("result_summary"),
+                            "verified": bool(d.get("verified", False)),
+                            "verification_evidence": d.get("verification_evidence"),
                             "error": d.get("error"),
                             "step": d.get("step", 0),
                             "subgoals": d.get("subgoals") or [],
                             "downloaded_files": d.get("downloaded_files") or [],
                             "extracted_data": d.get("extracted_data") or [],
-                            "visited_urls": d.get("_visited_urls") or [],
+                            "visited_urls": d.get("visited_urls") or d.get("_visited_urls") or [],
                             "failed_actions": d.get("failed_actions") or [],
                             "recovery_actions": d.get("recovery_actions") or [],
                             "report": d.get("final_report"),
                             "started_at": d.get("started_at") or row["created_at"],
                             "updated_at": d.get("updated_at") or row["updated_at"],
                         })
+                        if len(out) >= max(1, min(limit, 500)):
+                            break
                     except Exception:
                         continue
                 return out

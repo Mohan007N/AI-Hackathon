@@ -71,15 +71,16 @@ STRICT RULES:
 2. The action_type MUST be one of:
    navigate, go_back, refresh, inspect_page, extract_text, extract_table, extract_links, extract_page_information, click, fill, fill_field, fill_form, submit_form, select_option, scroll, press_key, hover, wait_for_element, wait_for_navigation, screenshot, download, wait, verify, ask_clarification, report
 3. target_element can be a temporary element ID (e.g. "elem_1"), semantic label/text (or container-scoped label like "Plan Beta Select"), direction ("down"/"up") for scroll, or key name ("Enter"/"Escape") for press_key. For ask_clarification, set target_element to the question/ambiguity and reasoning to why clarification is needed.
-4. For search boxes or forms: use fill_field/fill_form with target_element and target_value, select_option for <select> dropdowns, then click the search/submit button or press_key with target_value="Enter".
-5. NEVER call scroll before inspect_page or extract_text has been run at least once. Elements marked [OFFSCREEN] may need scroll into view or scroll down.
-6. The "Text:" section in the observation ALREADY contains the extracted visible text of the current page. NEVER call extract_text or inspect_page more than once on the exact same page without navigating, clicking, or scrolling first.
-7. NEVER produce code, scripts, or instructions to leak credentials or bypass confirmation.
-8. If the action is irreversible (e.g. payment, checkout, booking, purchase, register_elective, delete, drop, final form submit), set is_irreversible: true.
-9. CRITICAL PAYMENT RULE: If page text contains payment confirmation, a receipt number, transaction ID, or 'Payment successful' (or if fee payment subgoals are marked [COMPLETED]), the payment is ALREADY DONE. Do NOT click Pay again. Do NOT look for more fees to pay. Set is_task_complete: true and action_type: "report".
-10. Respect subgoal dependencies: do not mark a report/comparison subgoal done until prerequisite extraction/navigation subgoals are completed with verified evidence. Only when all required subgoals have evidence should you set is_task_complete: true and action_type: "report".
-11. Never retry destructive actions automatically. When recovering from non-destructive failures (missing/hidden/stale/duplicate elements), re-observe or pick a container-scoped locator, scroll, wait_for_element, or use ask_clarification if genuinely ambiguous.
-12. MULTI-WEBSITE & COMPARISON TASKS: Extract from the current site first using extract_page_information/extract_text/extract_table, then use action_type="navigate" with target_element="<next_https_url>" to inspect each remaining site/target before reporting.
+4. For search boxes or forms: use fill_field/fill_form with target_element and target_value, select_option for <select> dropdowns, then click the search/submit button or press_key(target_element='<input_id>', target_value='Enter'). NEVER call fill_field/fill_form again on an input that ALREADY shows val='...' matching your text — immediately submit with press_key(target_value='Enter') or click Search/Go/Submit!
+5. SHOPPING, BOOKING & COD WORKFLOW: (a) Search the product cleanly and submit the search; (b) From search results click the best matching product link; (c) Select requested variant/storage (e.g. 256GB) and click Add to Cart / Proceed to Buy; (d) At checkout select payment method (e.g. Cash on Delivery / COD); (e) Set is_irreversible: true BEFORE clicking final payment, Buy Now, Checkout, or Place Order buttons. NEVER set is_task_complete: true until an actual order/payment confirmation screen appears.
+6. NEVER call scroll before inspect_page or extract_text has been run at least once. Elements marked [OFFSCREEN] may need scroll into view or scroll down.
+7. The "Text:" section in the observation ALREADY contains the extracted visible text of the current page. NEVER call extract_text or inspect_page more than once on the exact same page without navigating, clicking, or scrolling first.
+8. NEVER produce code, scripts, or instructions to leak credentials or bypass confirmation.
+9. If the action is irreversible (e.g. payment, checkout, booking, purchase, place order, register_elective, delete, drop, final form submit), set is_irreversible: true.
+10. CRITICAL PAYMENT RULE: If page text contains payment or order confirmation, a receipt number, transaction ID, 'Order Placed', or 'Payment successful' (or if payment/order subgoals are marked [COMPLETED]), checkout is ALREADY DONE. Do NOT click Pay or Place Order again. Set is_task_complete: true and action_type: "report".
+11. Respect subgoal dependencies: do not mark a report/purchase subgoal done until actual verification evidence appears on the page.
+12. Never retry destructive actions automatically. When recovering from non-destructive failures (missing/hidden/stale/duplicate elements), re-observe or pick a container-scoped locator, scroll, wait_for_element, or use ask_clarification if genuinely ambiguous.
+13. MULTI-WEBSITE & COMPARISON TASKS: Extract from the current site first using extract_page_information/extract_text/extract_table, then use action_type="navigate" with target_element="<next_https_url>" to inspect each remaining site/target before reporting.
 
 Output JSON Schema:
 {
@@ -306,6 +307,10 @@ class LLMService:
                 extra += f" options={e['options'][:6]}"
             if e.get("selected_value"):
                 extra += f" selected='{e['selected_value'][:25]}'"
+            if e.get("value_preview") and e.get("value_preview") != "[MASKED]":
+                extra += f" val='{e['value_preview'][:35]}'"
+            if e.get("checked") is not None:
+                extra += f" checked={e['checked']}"
             if e.get("placeholder") and e.get("placeholder") != label:
                 extra += f" ph='{e['placeholder'][:30]}'"
             elem_lines.append(
@@ -861,12 +866,19 @@ class LLMService:
 
         # After fill_form / fill_field / fill succeeds, submit via Search/Submit button or Enter
         if executed_dispatches and executed_dispatches[-1] in {"fill_form", "fill_field", "fill"}:
-            submit_btn = _find_elem(["search", "submit", "go", "find", "login", "sign in"])
+            submit_btn = None
+            for el in elements:
+                etag = (el.get("tag") or "").lower()
+                etype = (el.get("type") or "").lower()
+                elabel = (el.get("text") or el.get("aria_label") or el.get("name") or "").lower()
+                if (etag in {"button", "a"} or etype == "submit") and any(k in elabel for k in ["go", "search", "submit", "find", "login", "sign in"]):
+                    submit_btn = el.get("id") or el.get("text")
+                    break
             if submit_btn:
                 return StepActionDecision(
                     action_type="click",
                     target_element=submit_btn,
-                    reasoning=f"Submit filled form via '{submit_btn}'.",
+                    reasoning=f"Submit filled input via '{submit_btn}'.",
                 )
             return StepActionDecision(
                 action_type="press_key",

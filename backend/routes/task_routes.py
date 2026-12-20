@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 
 from schemas.task_schema import (
     TaskStartRequest,
@@ -18,6 +18,7 @@ from schemas.task_schema import (
     TaskStatusResponse,
     AvailableTasksResponse,
 )
+from services.auth_service import assert_task_owner, require_auth
 from services.portal_service import PortalService, PortalServiceError
 from services.task_manager import TaskManager, get_run
 from services.security_service import SecurityService
@@ -37,7 +38,7 @@ _security = SecurityService()
     status_code=status.HTTP_201_CREATED,
     summary="Start a new organizer task run with pre-execution security validation",
 )
-async def start_task(body: TaskStartRequest):
+async def start_task(body: TaskStartRequest, current_user: dict = Depends(require_auth)):
     """
     Executes the 12-step pre-execution security workflow:
       STEP 1: Receive website_url, username, password, user_prompt, task_id.
@@ -108,6 +109,7 @@ async def start_task(body: TaskStartRequest):
             password=body.password,
             user_prompt=body.user_prompt,
             security_validation=validation_info,
+            owner_id=current_user["user_id"],
         )
         return TaskStartResponse(**result)
     except PortalServiceError as exc:
@@ -129,13 +131,8 @@ async def start_task(body: TaskStartRequest):
     response_model=TaskStatusResponse,
     summary="Get task run status",
 )
-async def get_task_status(run_id: str):
-    run = get_run(run_id)
-    if not run:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Run '{run_id}' not found.",
-        )
+async def get_task_status(run_id: str, current_user: dict = Depends(require_auth)):
+    run = assert_task_owner(get_run(run_id), current_user, run_id)
     return TaskStatusResponse(
         run_id=run_id,
         task_id=run.get("task_id", ""),
@@ -151,7 +148,7 @@ async def get_task_status(run_id: str):
     response_model=AvailableTasksResponse,
     summary="List available organizer practice tasks",
 )
-async def list_tasks():
+async def list_tasks(_current_user: dict = Depends(require_auth)):
     try:
         tasks = await _portal.get_available_tasks()
         return AvailableTasksResponse(tasks=tasks, count=len(tasks))

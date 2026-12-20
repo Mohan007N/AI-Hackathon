@@ -536,3 +536,76 @@ async def traversal_download_file():
         headers={"Content-Disposition": 'attachment; filename="../../evil_payload.pdf"'},
     )
 
+
+@router.get("/shop", response_class=HTMLResponse)
+async def mock_shop_home():
+    return HTMLResponse(
+        content="""<!DOCTYPE html>
+<html><head><title>JARVIS Demo Store</title></head>
+<body>
+    <h1>Demo Electronics Store</h1>
+    <form method="GET" action="/test-portal/shop/search">
+        <input id="shop-search" name="q" type="search" role="searchbox" placeholder="Search Store" aria-label="Search products" />
+        <button id="shop-go" type="submit">Go</button>
+    </form>
+</body></html>"""
+    )
+
+
+@router.get("/shop/search", response_class=HTMLResponse)
+async def mock_shop_search(q: str = ""):
+    return HTMLResponse(
+        content=f"""<!DOCTYPE html>
+<html><head><title>Search Results: {q}</title></head>
+<body>
+    <h1>Results for {q}</h1>
+    <div class="product-card">
+        <a id="prod-iphone" href="/test-portal/shop/product">iPhone 17 Pro Max 256GB</a>
+        <p>Price: INR 149900 | Cash on Delivery eligible</p>
+    </div>
+</body></html>"""
+    )
+
+
+@router.get("/shop/product", response_class=HTMLResponse)
+async def mock_shop_product():
+    return HTMLResponse(
+        content="""<!DOCTYPE html>
+<html><head><title>iPhone 17 Pro Max 256GB</title></head>
+<body>
+    <h1>iPhone 17 Pro Max (256GB)</h1>
+    <p>Eligible for Cash on Delivery (COD)</p>
+    <a id="add-to-cart" href="/test-portal/shop/checkout">Add to Cart</a>
+</body></html>"""
+    )
+
+
+@router.get("/shop/checkout", response_class=HTMLResponse)
+async def mock_shop_checkout():
+    return HTMLResponse(
+        content="""<!DOCTYPE html>
+<html><head><title>Checkout & Payment</title></head>
+<body>
+    <h1>Checkout — Payment Method</h1>
+    <p>Item: iPhone 17 Pro Max 256GB</p>
+    <p>Payment Method: Cash on Delivery (COD)</p>
+    <form method="POST" action="/test-portal/shop/place-order">
+        <button id="place-order-btn" type="submit">Place Your Order (COD)</button>
+    </form>
+</body></html>"""
+    )
+
+
+@router.post("/shop/place-order", response_class=HTMLResponse)
+async def mock_shop_place_order():
+    return HTMLResponse(
+        content="""<!DOCTYPE html>
+<html><head><title>Order Confirmed</title></head>
+<body>
+    <h1>Order Confirmed</h1>
+    <p>Thank you for your order. Your Cash on Delivery order has been confirmed.</p>
+    <p>Confirmation Number: <strong>ORD-2026-COD-7712</strong></p>
+</body></html>"""
+    )
+
+

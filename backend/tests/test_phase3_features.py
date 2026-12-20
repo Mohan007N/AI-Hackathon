@@ -53,7 +53,7 @@ def local_portal():
 
 
 @pytest.mark.asyncio
-async def test_real_browser_manual_auth_pause_and_resume_with_verification(local_portal, monkeypatch, test_client):
+async def test_real_browser_manual_auth_pause_and_resume_with_verification(local_portal, monkeypatch, test_client, test_user):
     monkeypatch.setattr(settings, "BROWSER_HEADLESS", True)
     monkeypatch.setattr(settings, "MANUAL_AUTH_TIMEOUT_SECONDS", 25)
 
@@ -84,6 +84,7 @@ async def test_real_browser_manual_auth_pause_and_resume_with_verification(local
     _set_run(run_id, {
         "run_id": run_id,
         "task_id": run_id,
+        "owner_id": test_user["user_id"],
         "portal_url": chal_url,
         "website_url": chal_url,
         "task_request": "Complete verification and inspect portal dashboard.",
@@ -148,7 +149,7 @@ async def test_real_browser_manual_auth_pause_and_resume_with_verification(local
 
 
 @pytest.mark.asyncio
-async def test_user_pause_resume_and_cancel_controls(test_client):
+async def test_user_pause_resume_and_cancel_controls(test_client, test_user):
     from routes.automation_routes import _manager as route_mgr
     orig_parse = route_mgr._llm.parse_task_request
     orig_decide = route_mgr._llm.decide_next_action
@@ -193,6 +194,7 @@ async def test_user_pause_resume_and_cancel_controls(test_client):
     _set_run(run_id, {
         "run_id": run_id,
         "task_id": run_id,
+        "owner_id": test_user["user_id"],
         "portal_url": "https://example.com",
         "website_url": "https://example.com",
         "task_request": "Read Example Domain",
@@ -383,7 +385,7 @@ async def test_intelligent_failure_classification_and_non_destructive_recovery()
 
 
 @pytest.mark.asyncio
-async def test_clarification_pause_and_resume_via_api(test_client):
+async def test_clarification_pause_and_resume_via_api(test_client, test_user):
     from routes.automation_routes import _manager as route_mgr
     orig_parse = route_mgr._llm.parse_task_request
     orig_decide = route_mgr._llm.decide_next_action
@@ -425,7 +427,7 @@ async def test_clarification_pause_and_resume_via_api(test_client):
 
     run_id = f"jv_clar_{uuid.uuid4().hex[:8]}"
     _set_run(run_id, {
-        "run_id": run_id, "task_id": run_id, "portal_url": "https://example.com",
+        "run_id": run_id, "task_id": run_id, "owner_id": test_user["user_id"], "portal_url": "https://example.com",
         "website_url": "https://example.com", "task_request": "Pick the better plan", "status": "started", "step": 0,
     })
 
@@ -477,20 +479,24 @@ async def test_visual_browser_geometry_and_hash_diff_real_playwright(local_porta
         assert len(dup_selects) >= 2
         assert all((e.get("duplicate_count") or 0) >= 2 for e in dup_selects)
 
-        # Trigger dynamic DOM load and verify visual hash changed cleanly
-        await browser.click_element("Load Delayed Options")
-        await asyncio.sleep(0.5)
+        # Wait for delayed DOM element to finish settling, then click it and verify visual hash changes cleanly
+        assert await browser.wait_for_element("Delayed Ready Action", timeout_ms=2500) is True
+        sig_settled = await browser.compute_visual_signature()
+        assert sig_settled is not None and len(sig_settled) == 16
+        assert await browser.click_element("Delayed Ready Action") is True
+        await asyncio.sleep(0.2)
         sig_after = await browser.compute_visual_signature()
-        assert sig_after is not None and sig_after != sig_before
+        assert sig_after is not None and sig_after != sig_settled
     finally:
         await browser.close()
 
 
-def test_report_generation_markdown_export_and_credential_privacy(test_client):
+def test_report_generation_markdown_export_and_credential_privacy(test_client, test_user):
     run_id = f"jv_rep_{uuid.uuid4().hex[:8]}"
     _set_run(run_id, {
         "run_id": run_id,
         "task_id": run_id,
+        "owner_id": test_user["user_id"],
         "portal_url": "https://example.com",
         "website_url": "https://example.com",
         "_username": "secret_student_user",
@@ -540,7 +546,7 @@ def test_report_generation_markdown_export_and_credential_privacy(test_client):
 
 
 @pytest.mark.asyncio
-async def test_restart_resumability_honesty_and_safe_retry_endpoint(test_client):
+async def test_restart_resumability_honesty_and_safe_retry_endpoint(test_client, test_user):
     # Verify TaskPersistence honestly marks interrupted browser runs non-resumable on restart
     with tempfile.TemporaryDirectory() as tmpdir:
         db_file = Path(tmpdir) / "test_restart.db"
@@ -565,10 +571,16 @@ async def test_restart_resumability_honesty_and_safe_retry_endpoint(test_client)
         assert "cannot resume live browser" in (row["error"] or "").lower()
 
     # Verify /retry starts a fresh consequential-safe task without bypassing approvals
+    from services.auth_service import get_auth_service
+    from services.task_manager import _runs
+    retry_user, retry_tok = get_auth_service().register_user(
+        "Retry Test", f"retry_{uuid.uuid4().hex[:8]}@jarvis.local", "RetryPass!123"
+    )
     src_id = f"jv_src_{uuid.uuid4().hex[:8]}"
     _set_run(src_id, {
         "run_id": src_id,
         "task_id": src_id,
+        "owner_id": retry_user["user_id"],
         "portal_url": "https://example.com",
         "website_url": "https://example.com",
         "_username": "leaked_check_user",
@@ -583,7 +595,10 @@ async def test_restart_resumability_honesty_and_safe_retry_endpoint(test_client)
     orig_exec = route_mgr.execute
     route_mgr.execute = AsyncMock()
     try:
-        resp = test_client.post(f"/api/automation/{src_id}/retry")
+        resp = test_client.post(
+            f"/api/automation/{src_id}/retry",
+            headers={"Authorization": f"Bearer {retry_tok}"},
+        )
         assert resp.status_code == 200
         data = resp.json()
         assert data["success"] is True
@@ -597,3 +612,230 @@ async def test_restart_resumability_honesty_and_safe_retry_endpoint(test_client)
         assert new_run["user_approved"] is False
     finally:
         route_mgr.execute = orig_exec
+        _runs.pop(src_id, None)
+
+
+@pytest.mark.asyncio
+async def test_loop_abort_and_incomplete_order_never_claim_completed():
+    manager = TaskManager()
+    # Direct verification check on Amazon-like homepage excerpt with uncompleted subgoals + loop abort
+    ok, msg = manager._verify_success_intent(
+        intent="purchase_or_book",
+        goal="Order an iPhone 17 Pro Max 256GB with cash on delivery",
+        task_request="order me a iphone 17 pro max 256gb cod",
+        final_text="Online Shopping site in India Search Amazon.in Delivering to Chennai",
+        page_structure={"url": "https://www.amazon.in/", "title": "Amazon.in", "elements": []},
+        downloaded_files=[],
+        actions_history=[{"step": 1, "action": "execute_fill_field", "result": "success"}],
+        subgoals=[
+            {"id": "subgoal_1", "description": "Search product", "required": True, "completed": False},
+            {"id": "subgoal_2", "description": "Complete order", "required": True, "completed": False},
+        ],
+        loop_aborted=True,
+    )
+    assert ok is False
+    assert "aborted" in msg.lower() or "verification failed" in msg.lower()
+
+    # Even without loop_aborted, an order task cannot pass verification on homepage/search text
+    ok2, msg2 = manager._verify_success_intent(
+        intent="purchase_or_book",
+        goal="Order an iPhone 17 Pro Max 256GB with cash on delivery",
+        task_request="order me a iphone 17 pro max 256gb cod",
+        final_text="Search results for iPhone 17 Pro Max 256GB",
+        page_structure={"url": "https://www.amazon.in/s?k=iphone", "title": "Amazon Search", "elements": []},
+        downloaded_files=[],
+        actions_history=[{"step": 1, "action": "execute_press_key", "result": "success"}],
+        subgoals=[
+            {"id": "subgoal_1", "description": "Search product", "required": True, "completed": True},
+            {"id": "subgoal_2", "description": "Complete purchase up to order confirmation", "required": True, "completed": False},
+        ],
+        loop_aborted=False,
+    )
+    assert ok2 is False
+    assert "order" in msg2.lower()
+
+    # End-to-end mocked workflow reproducing repetitive fill_field loop abort -> MUST end as not_done/failed
+    mb = MagicMock()
+    mb.is_alive = MagicMock(return_value=True)
+    mb.start = AsyncMock()
+    mb.navigate = AsyncMock(return_value={"url": "https://www.amazon.in/", "title": "Amazon.in", "status": 200})
+    mb.extract_page_structure = AsyncMock(return_value={
+        "url": "https://www.amazon.in/", "title": "Amazon.in",
+        "text_snippet": "Delivering to Chennai All Categories",
+        "elements": [{"id": "elem_5", "tag": "input", "type": "text", "placeholder": "Email"}],
+        "interactive": {"links": [], "buttons": [], "inputs": ["elem_5"]}, "tables_count": 0, "tables": [],
+    })
+    mb.get_page_text = AsyncMock(return_value="Delivering to Chennai All Categories")
+    mb.get_security_scan_text = AsyncMock(return_value="Delivering to Chennai All Categories")
+    mb.get_current_url = AsyncMock(return_value="https://www.amazon.in/")
+    mb.take_screenshot = AsyncMock(return_value=None)
+    mb.detect_manual_auth_challenge = AsyncMock(return_value=None)
+    mb.is_session_expired = AsyncMock(return_value=False)
+    mb.is_logged_out = AsyncMock(return_value=False)
+    mb.fill_field = AsyncMock(return_value=True)
+    mb.wait_for_navigation = AsyncMock()
+    mb.close = AsyncMock()
+
+    manager._llm.parse_task_request = AsyncMock(return_value=TaskPlan(
+        intent="purchase_or_book",
+        goal="Order iPhone 17 Pro Max 256GB COD",
+        steps=["Search item", "Complete checkout"],
+        subgoals=[
+            SubGoal(id="subgoal_1", description="Search iPhone", required=True),
+            SubGoal(id="subgoal_2", description="Complete purchase flow up to order confirmation", dependencies=["subgoal_1"], required=True),
+        ],
+        actions=["fill_field", "click", "report"],
+    ))
+    manager._llm.decide_next_action = AsyncMock(return_value=StepActionDecision(
+        action_type="fill_field",
+        target_element="elem_5",
+        target_value="test",
+        reasoning="Fill field",
+    ))
+
+    run_id = f"jv_loopfail_{uuid.uuid4().hex[:8]}"
+    _set_run(run_id, {
+        "run_id": run_id, "task_id": run_id,
+        "portal_url": "https://www.amazon.in/", "website_url": "https://www.amazon.in/",
+        "task_request": "order me a iphone 17 pro max 256gb cod", "status": "started", "step": 0,
+    })
+    res = await manager.execute(run_id, browser=mb)
+    assert res["status"] != "completed"
+    assert res["result_status"] == "not_done"
+    assert res["lifecycle_status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_duplicate_search_fill_auto_submits_and_requires_payment_approval_real_browser(local_portal, monkeypatch, test_client, test_user):
+    monkeypatch.setattr(settings, "BROWSER_HEADLESS", True)
+    from routes.automation_routes import _manager as route_mgr
+    orig_parse = route_mgr._llm.parse_task_request
+    orig_decide = route_mgr._llm.decide_next_action
+
+    route_mgr._llm.parse_task_request = AsyncMock(return_value=TaskPlan(
+        intent="purchase_or_book",
+        goal="Order iPhone 17 Pro Max 256GB COD",
+        steps=["Search item", "Add to Cart", "Checkout with COD"],
+        subgoals=[
+            SubGoal(id="subgoal_1", description="Search and open iPhone 17 Pro Max 256GB", required=True),
+            SubGoal(id="subgoal_2", description="Complete order placement with COD", dependencies=["subgoal_1"], required=True),
+        ],
+        actions=["fill_field", "press_key", "click", "report"],
+    ))
+
+    async def smart_or_looping_shop_decide(**kwargs):
+        info = kwargs.get("current_page_info", {})
+        cur_u = info.get("url", "")
+        elems = info.get("elements", [])
+        hist = kwargs.get("previous_actions", [])
+        if cur_u.endswith("/shop"):
+            # Intentionally return duplicate fill_field even after filling once to test auto-submit guard!
+            search_el = next((e for e in elems if "search" in str(e.get("aria_label") or e.get("placeholder") or "").lower()), elems[0])
+            return StepActionDecision(
+                action_type="fill_field",
+                target_element=search_el["id"],
+                target_value="iPhone 17 Pro Max 256GB",
+                reasoning="Filling search box to locate iPhone 17 Pro Max 256GB for COD",
+            )
+        if "/shop/search" in cur_u:
+            return StepActionDecision(
+                action_type="click",
+                target_element="iPhone 17 Pro Max 256GB",
+                reasoning="Open product page to verify COD",
+                subgoal_id_completed="subgoal_1",
+            )
+        if "/shop/product" in cur_u:
+            # Must NOT trigger false payment approval on Add to Cart even though reasoning mentions COD!
+            return StepActionDecision(
+                action_type="click",
+                target_element="Add to Cart",
+                reasoning="Add product to cart so we can proceed to COD payment",
+            )
+        if "/shop/checkout" in cur_u:
+            return StepActionDecision(
+                action_type="click",
+                target_element="Place Your Order (COD)",
+                reasoning="Confirm COD payment and place the order",
+            )
+        if "/shop/place-order" in cur_u:
+            return StepActionDecision(
+                action_type="report",
+                reasoning="Order Confirmed ORD-2026-COD-7712 via Cash on Delivery.",
+                subgoal_id_completed="subgoal_2",
+                is_task_complete=True,
+            )
+        return StepActionDecision(action_type="inspect_page", reasoning="Inspect")
+
+    route_mgr._llm.decide_next_action = AsyncMock(side_effect=smart_or_looping_shop_decide)
+
+    run_id = f"jv_shop_{uuid.uuid4().hex[:8]}"
+    shop_url = f"{local_portal}/test-portal/shop"
+    _set_run(run_id, {
+        "run_id": run_id, "task_id": run_id, "owner_id": test_user["user_id"],
+        "portal_url": shop_url, "website_url": shop_url,
+        "task_request": "order me a iphone 17 pro max 256gb cod",
+        "user_approved": True,
+        "status": "started", "step": 0,
+    })
+
+    exec_task = asyncio.create_task(route_mgr.execute(run_id))
+    try:
+        # Must browse through search + product + Add to Cart WITHOUT premature approval, and pause AT CHECKOUT PAYMENT!
+        for _ in range(120):
+            r = get_run(run_id)
+            if r and r.get("status") == "needs_approval":
+                break
+            await asyncio.sleep(0.1)
+
+        paused = get_run(run_id)
+        assert paused["status"] == "needs_approval"
+        assert "Place Your Order" in (paused["pending_approval"].get("target") or "") or "Place Your Order" in (paused["pending_approval"].get("description") or "")
+        assert any(ev.get("type") == "auto_submit_search" for ev in paused.get("events", []))
+
+        # Approve at the time of payment!
+        appr_resp = test_client.post(f"/api/automation/{run_id}/approval", json={
+            "approved": True,
+            "approval_request_id": paused["pending_approval"]["approval_request_id"],
+            "reason": "Confirmed Cash on Delivery order placement",
+        })
+        assert appr_resp.status_code == 200
+
+        final = await asyncio.wait_for(exec_task, timeout=15)
+        assert final["status"] == "completed"
+        assert final["result_status"] == "done"
+        assert "ORD-2026-COD-7712" in (final.get("result_summary") or "") or "confirmed" in (final.get("result_summary") or "").lower()
+    finally:
+        if not exec_task.done():
+            exec_task.cancel()
+        route_mgr._llm.parse_task_request = orig_parse
+        route_mgr._llm.decide_next_action = orig_decide
+
+
+@pytest.mark.asyncio
+async def test_llm_elem_lines_include_value_preview(monkeypatch):
+    from services.llm_service import LLMService
+    captured_prompts = []
+
+    llm = LLMService(api_key="dummy_api_key_for_unit_tests_only")
+
+    async def fake_call(payload):
+        captured_prompts.append(payload["messages"][1]["content"])
+        return {"choices": [{"message": {"content": '{"action_type": "press_key", "target_element": "elem_11", "target_value": "Enter", "reasoning": "Submit search"}'}}]}
+
+    monkeypatch.setattr(llm, "_call_api_with_retry", fake_call)
+    dec = await llm.decide_next_action(
+        goal="Search Amazon",
+        task_request="order me iphone",
+        current_page_info={
+            "url": "https://www.amazon.in/",
+            "title": "Amazon.in",
+            "elements": [
+                {"id": "elem_11", "tag": "input", "type": "text", "placeholder": "Search Amazon.in", "value_preview": "iPhone 17 Pro Max 256GB"}
+            ],
+            "interactive": {},
+        },
+        previous_actions=[],
+    )
+    assert dec.action_type == "press_key"
+    assert "val='iPhone 17 Pro Max 256GB'" in captured_prompts[0]
+

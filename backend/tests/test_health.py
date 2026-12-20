@@ -16,7 +16,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 from main import app
 
-client = TestClient(app)
+from tests.conftest import get_or_create_test_user
+
+_, _TEST_TOKEN = get_or_create_test_user()
+client = TestClient(app, headers={"Authorization": f"Bearer {_TEST_TOKEN}"})
 
 
 def test_root():

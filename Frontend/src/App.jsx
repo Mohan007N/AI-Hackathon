@@ -13,10 +13,11 @@ const API_BASE = (
   import.meta.env.VITE_AUTOMATION_API_URL ||
   import.meta.env.VITE_API_BASE_URL ||
   import.meta.env.VITE_BACKEND_URL ||
-  (typeof window !== 'undefined' && ['localhost', '127.0.0.1'].includes(window.location.hostname) ? 'http://localhost:8000' : '')
+  (typeof window !== 'undefined' && ['localhost', '127.0.0.1'].includes(window.location.hostname)
+    ? `http://${window.location.hostname}:8000`
+    : '')
 ).trim().replace(/\/$/, '')
-const USERS_KEY = 'jarvis-demo-users-v2'
-const SESSION_KEY = 'jarvis-demo-session-v2'
+axios.defaults.withCredentials = true
 const RECORDS_PREFIX = 'jarvis-records-v2:'
 const LOGS_PREFIX = 'jarvis-activity-v2:'
 const APPROVALS_PREFIX = 'jarvis-approvals-v2:'
@@ -100,23 +101,7 @@ function readArray(key) {
   try { const parsed = JSON.parse(localStorage.getItem(key) || '[]'); return Array.isArray(parsed) ? parsed : [] }
   catch { return [] }
 }
-function loadUsers() {
-  try { const parsed = JSON.parse(localStorage.getItem(USERS_KEY) || '[]'); return Array.isArray(parsed) ? parsed : [] }
-  catch { return [] }
-}
 function saveArray(key, value) { localStorage.setItem(key, JSON.stringify(value)) }
-
-async function passwordVerifier(password, saltHex) {
-  const encoder = new TextEncoder()
-  const salt = Uint8Array.from(saltHex.match(/.{1,2}/g).map(pair => parseInt(pair, 16)))
-  const material = await crypto.subtle.importKey('raw', encoder.encode(password), 'PBKDF2', false, ['deriveBits'])
-  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: 150000, hash: 'SHA-256' }, material, 256)
-  return [...new Uint8Array(bits)].map(byte => byte.toString(16).padStart(2, '0')).join('')
-}
-function randomSalt() {
-  const bytes = crypto.getRandomValues(new Uint8Array(16))
-  return [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('')
-}
 
 function checkWebsiteSafety(rawUrl) {
   let parsed
@@ -209,25 +194,34 @@ function AuthScreen({ onAuthenticated }) {
     if (password.length < 8) { setError('Use a password with at least 8 characters.'); return }
     setBusy(true)
     try {
-      const users = loadUsers()
+      if (!API_BASE) {
+        setError('Backend API URL is not configured.')
+        return
+      }
       if (mode === 'signup') {
         if (!name.trim()) { setError('Enter your name.'); return }
         if (password !== confirm) { setError('The passwords do not match.'); return }
-        if (users.some(user => user.email === cleanEmail)) { setError('An account with this email already exists. Please sign in.'); return }
-        const salt = randomSalt()
-        const verifier = await passwordVerifier(password, salt)
-        const user = { name: name.trim(), email: cleanEmail, salt, verifier, createdAt: isoNow() }
-        saveArray(USERS_KEY, [...users, user])
-        onAuthenticated({ name: user.name, email: user.email })
+        const resp = await axios.post(`${API_BASE}/api/auth/register`, {
+          name: name.trim(),
+          email: cleanEmail,
+          password,
+        })
+        if (resp.data?.token) {
+          axios.defaults.headers.common['Authorization'] = `Bearer ${resp.data.token}`
+        }
+        onAuthenticated(resp.data.user)
       } else {
-        const user = users.find(item => item.email === cleanEmail)
-        if (!user) { setError('No local demo account was found for this email. Create an account first.'); return }
-        const verifier = await passwordVerifier(password, user.salt)
-        if (verifier !== user.verifier) { setError('Incorrect password. Please try again.'); return }
-        onAuthenticated({ name: user.name, email: user.email })
+        const resp = await axios.post(`${API_BASE}/api/auth/login`, {
+          email: cleanEmail,
+          password,
+        })
+        if (resp.data?.token) {
+          axios.defaults.headers.common['Authorization'] = `Bearer ${resp.data.token}`
+        }
+        onAuthenticated(resp.data.user)
       }
     } catch (err) {
-      setError(err?.message || 'Authentication could not be completed in this browser.')
+      setError(err?.response?.data?.detail || err?.message || 'Authentication failed.')
     } finally { setBusy(false) }
   }
 
@@ -238,7 +232,7 @@ function AuthScreen({ onAuthenticated }) {
         <div className="auth-icon"><Bot size={22}/></div>
         <div className="eyebrow">YOUR AUTONOMOUS AI BROWSER ASSISTANT</div>
         <h1>{mode === 'login' ? 'Welcome back' : 'Create your account'}</h1>
-        <p className="auth-subtitle">{mode === 'login' ? 'Sign in to continue to your live agent workspace and saved records.' : 'Create a local demo account to keep your live agent workspace and records in one place.'}</p>
+        <p className="auth-subtitle">{mode === 'login' ? 'Sign in to continue to your live agent workspace and saved records.' : 'Create an account on the JARVIS backend to keep your sessions and tasks isolated.'}</p>
         <div className="auth-tabs"><button className={mode === 'login' ? 'active' : ''} onClick={() => changeMode('login')} type="button">Sign in</button><button className={mode === 'signup' ? 'active' : ''} onClick={() => changeMode('signup')} type="button">Sign up</button></div>
         <form onSubmit={submit} className="auth-form">
           {mode === 'signup' && <Field label="Full name"><input value={name} onChange={e => setName(e.target.value)} placeholder="Your name" autoComplete="name" required/></Field>}
@@ -249,7 +243,7 @@ function AuthScreen({ onAuthenticated }) {
           {message && <div className="alert alert-info"><Activity size={16}/>{message}</div>}
           <button className="button primary auth-submit" type="submit" disabled={busy}>{busy ? <LoaderCircle className="spin" size={17}/> : mode === 'login' ? <LockKeyhole size={16}/> : <UserPlus size={16}/>} {mode === 'login' ? 'Sign in to JARVIS' : 'Create account'} <ArrowRight size={16}/></button>
         </form>
-        <div className="auth-footnote"><ShieldCheck size={15}/><span>Demo authentication is stored in this browser only. Production accounts require a secure backend.</span></div>
+        <div className="auth-footnote"><ShieldCheck size={15}/><span>Authenticated with scrypt password hashing and HttpOnly session cookies stored securely on the backend.</span></div>
       </section>
       <aside className="auth-aside"><div className="aside-orb"><Sparkles size={26}/></div><div className="eyebrow">ONE PROMPT. MANY SITES.</div><h2>Your web tasks,<br/>under one roof.</h2><p>Enter a website, describe the outcome you need, and let JARVIS execute every step safely in a live browser with visual verification.</p><div className="auth-feature"><span><Globe2 size={17}/></span><div><strong>Work across websites</strong><small>Runs in visible Playwright Chromium.</small></div></div><div className="auth-feature"><span><ShieldCheck size={17}/></span><div><strong>Safety and approvals</strong><small>Restricted destinations are blocked. Sensitive actions pause for in-session approval.</small></div></div><div className="auth-feature"><span><Monitor size={17}/></span><div><strong>Live visual workspace</strong><small>Watch actions, DOM structure, and browser screenshots in real time.</small></div></div></aside>
     </div>
@@ -291,6 +285,8 @@ function AgentWorkspace({ task, maxSteps = 25, onStop, onPause, onResume, onRetr
   const [pauseBusy, setPauseBusy] = useState(false)
   const [clarificationText, setClarificationText] = useState('')
   const [centerView, setCenterView] = useState('screenshot') // 'screenshot' | 'dom' | 'html'
+  const [htmlPreview, setHtmlPreview] = useState('')
+  const [htmlPreviewBusy, setHtmlPreviewBusy] = useState(false)
   const [domTab, setDomTab] = useState('buttons') // 'buttons' | 'links' | 'inputs' | 'tables' | 'text'
   const [actionBusy, setActionBusy] = useState(false)
   const [actionNotice, setActionNotice] = useState(null)
@@ -323,7 +319,25 @@ function AgentWorkspace({ task, maxSteps = 25, onStop, onPause, onResume, onRetr
   }, [screenshotError, task?.status])
 
   const screenshotUrl = `${API_BASE}/api/automation/${task.id}/screenshot?t=${screenshotTimestamp}`
-  const htmlUrl = `${API_BASE}/api/automation/${task.id}/html`
+
+  useEffect(() => {
+    if (centerView !== 'html' || !task?.id || !API_BASE) return
+    let cancelled = false
+    setHtmlPreviewBusy(true)
+    axios.get(`${API_BASE}/api/automation/${task.id}/html`, { timeout: 8000 })
+      .then(res => {
+        if (!cancelled) {
+          setHtmlPreview(String(res.data?.html_text || ''))
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setHtmlPreview('Sanitized page source is not available right now.')
+      })
+      .finally(() => {
+        if (!cancelled) setHtmlPreviewBusy(false)
+      })
+    return () => { cancelled = true }
+  }, [centerView, task?.id, task?.step, task?.updated_at])
   const isPendingApproval = Boolean(task?.pending_approval) && ['needs_approval', 'waiting_for_approval'].includes(task.status)
   const isPausedState = Boolean(task?.paused || task?.manual_intervention || ['paused', 'waiting_manual_auth', 'waiting_for_manual_auth', 'waiting_clarification'].includes(task.status))
   const isFinished = ['completed', 'failed', 'stopped', 'not_done', 'cancelled', 'blocked', 'invalid'].includes(task.status)
@@ -650,7 +664,7 @@ function AgentWorkspace({ task, maxSteps = 25, onStop, onPause, onResume, onRetr
                   type="button"
                   className={`bview-btn ${centerView === 'html' ? 'active' : ''}`}
                   onClick={() => setCenterView('html')}
-                  title="View live rendered HTML iframe"
+                  title="View sanitized read-only page source"
                 >
                   <Layers size={12} /> Page HTML
                 </button>
@@ -791,12 +805,14 @@ function AgentWorkspace({ task, maxSteps = 25, onStop, onPause, onResume, onRetr
               )}
 
               {centerView === 'html' && (
-                <iframe
-                  src={htmlUrl}
-                  title="Live Page DOM HTML"
-                  className="browser-html-frame"
-                  sandbox="allow-same-origin allow-scripts"
-                />
+                <div className="browser-html-preview" style={{ height: '100%', overflow: 'auto', padding: '12px', background: '#0f172a', color: '#e2e8f0' }}>
+                  <div style={{ fontSize: '11px', color: '#94a3b8', marginBottom: '8px' }}>
+                    Sanitized read-only source snapshot (scripts disabled · redacted)
+                  </div>
+                  <pre style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: '11px', lineHeight: 1.45, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }}>
+                    {htmlPreviewBusy ? 'Loading sanitized page source...' : (htmlPreview || 'No page source captured yet.')}
+                  </pre>
+                </div>
               )}
             </div>
 
@@ -1341,9 +1357,8 @@ function AgentWorkspace({ task, maxSteps = 25, onStop, onPause, onResume, onRetr
 // ═════════════════════════════════════════════════════════════════════════════
 
 function App() {
-  const [user, setUser] = useState(() => {
-    try { return JSON.parse(sessionStorage.getItem(SESSION_KEY) || 'null') } catch { return null }
-  })
+  const [user, setUser] = useState(null)
+  const [authChecking, setAuthChecking] = useState(true)
   const [view, setView] = useState('console') // 'console' | 'workspace' | 'records' | 'approvals'
   const [url, setUrl] = useState('')
   const [prompt, setPrompt] = useState('')
@@ -1409,18 +1424,53 @@ function App() {
     if (user && backendHealthy) fetchBackendHistory()
   }, [user?.email, backendHealthy, view])
 
-  // Sync session & local storage
+  // Verify authenticated backend session cookie on startup and clear stale state on 401
+  useEffect(() => {
+    if (!API_BASE) {
+      setAuthChecking(false)
+      return
+    }
+    let mounted = true
+    axios.get(`${API_BASE}/api/auth/me`, { timeout: 5000 })
+      .then(res => {
+        if (mounted && res.data?.user) setUser(res.data.user)
+      })
+      .catch(() => {
+        if (mounted) {
+          delete axios.defaults.headers.common['Authorization']
+          setUser(null)
+        }
+      })
+      .finally(() => {
+        if (mounted) setAuthChecking(false)
+      })
+    const interceptorId = axios.interceptors.response.use(
+      response => response,
+      err => {
+        if (err?.response?.status === 401 && !String(err?.config?.url || '').includes('/api/auth/')) {
+          delete axios.defaults.headers.common['Authorization']
+          setUser(null)
+        }
+        return Promise.reject(err)
+      }
+    )
+    return () => {
+      mounted = false
+      axios.interceptors.response.eject(interceptorId)
+    }
+  }, [])
+
+  // Sync user-scoped local workspace caches (never passwords or session tokens)
   useEffect(() => {
     if (user) {
-      sessionStorage.setItem(SESSION_KEY, JSON.stringify(user))
       setRecords(readArray(recordsKey(user.email)))
       setLogs(readArray(logsKey(user.email)))
       setApprovals(readArray(approvalsKey(user.email)))
     } else {
-      sessionStorage.removeItem(SESSION_KEY)
       setRecords([])
       setLogs([])
       setApprovals([])
+      setBackendHistory([])
       setSelectedId(null)
     }
   }, [user?.email])
@@ -1476,8 +1526,9 @@ function App() {
               final_report: data.final_report || prev.final_report || null,
               has_screenshot: Boolean(data.has_screenshot),
               events: data.events?.length ? data.events : prev.events,
-              verified: data.verified,
-              verification_details: data.verification_details,
+              verified: Boolean(data.verified),
+              verification_evidence: data.verification_evidence || '',
+              verification_details: data.verification_evidence || data.verification_details,
               last_decision: data.last_decision || prev.last_decision,
               updated_at: data.updated_at || isoNow(),
             }
@@ -1510,7 +1561,7 @@ function App() {
     const connectSSE = () => {
       if (isCancelled || isFinished) return
       try {
-        eventSource = new EventSource(`${API_BASE}/api/automation/${taskId}/events`)
+        eventSource = new EventSource(`${API_BASE}/api/automation/${taskId}/events`, { withCredentials: true })
         eventSource.onmessage = e => {
           try {
             const payload = JSON.parse(e.data)
@@ -1612,11 +1663,14 @@ function App() {
 
   const authenticate = nextUser => {
     setUser(nextUser)
-    sessionStorage.setItem(SESSION_KEY, JSON.stringify(nextUser))
   }
 
-  const logout = () => {
+  const logout = async () => {
     addLog('Signed out', { detail: 'The user ended the current JARVIS session.' })
+    try {
+      if (API_BASE) await axios.post(`${API_BASE}/api/auth/logout`)
+    } catch {}
+    delete axios.defaults.headers.common['Authorization']
     setUser(null)
     setActiveTask(null)
     setCredentials({ username: '', password: '', noLogin: false })
@@ -1975,6 +2029,14 @@ function App() {
     persistRecords([])
     setSelectedId(null)
     addLog('Task records cleared', { detail: 'All saved task records were cleared.' })
+  }
+
+  if (authChecking) {
+    return (
+      <main className="auth-shell" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+        <LoaderCircle className="spin" size={28} />
+      </main>
+    )
   }
 
   if (!user) return <AuthScreen onAuthenticated={authenticate} />
@@ -2560,7 +2622,7 @@ function App() {
                     </div>
                     <div className="report-section">
                       <h3>Verification Evidence &amp; Limitations</h3>
-                      {(rep.verification_evidence || []).map((ev, i) => <div key={i} style={{ fontSize: '13px', marginBottom: '4px' }}>• {ev}</div>)}
+                      {(Array.isArray(rep.verification_evidence) ? rep.verification_evidence : (rep.verification_evidence ? [String(rep.verification_evidence)] : [])).map((ev, i) => <div key={i} style={{ fontSize: '13px', marginBottom: '4px' }}>• {ev}</div>)}
                       {(rep.limitations || []).map((lim, i) => <div key={i} style={{ fontSize: '13px', color: '#b91c1c', marginTop: '4px' }}>⚠ {lim}</div>)}
                     </div>
                   </section>

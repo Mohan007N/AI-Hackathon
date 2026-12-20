@@ -23,7 +23,7 @@ import logging
 import os
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, AsyncGenerator, Optional
 from urllib.parse import urljoin, urlparse
@@ -37,6 +37,7 @@ from services.approval_service import ApprovalService
 from services.report_service import ReportService
 from services.task_persistence import TaskPersistence
 from utils.action_logger import log_action, read_logs
+from utils.redaction import redact_sensitive
 from utils.security_rules import DESTRUCTIVE_ACTION_TYPES
 from schemas.agent_schema import TaskPlan, StepActionDecision, SubGoal
 
@@ -77,9 +78,32 @@ def _derive_lifecycle_status(
     return "failed"
 
 
-# ── Persistent run store ────────────────────────────────────────────────────────
+def _callable_accepts(fn: Any, param_name: str) -> bool:
+    """Return True if *fn* accepts *param_name* as a keyword argument (or accepts **kwargs)."""
+    if type(fn).__name__ in {"AsyncMock", "MagicMock", "Mock"}:
+        return True
+    try:
+        sig = inspect.signature(fn)
+        return param_name in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except Exception:
+        return False
+
+
+# ── Persistent run store & per-task browser locks ─────────────────────────────
 _persistence = TaskPersistence()
 _runs: dict[str, dict[str, Any]] = _persistence.load_all_runs()
+_browser_locks: dict[str, asyncio.Lock] = {}
+
+
+def _get_browser_lock(run_id: str) -> asyncio.Lock:
+    """Return the per-task asyncio lock serializing all browser operations and teardown."""
+    lock = _browser_locks.get(run_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _browser_locks[run_id] = lock
+    return lock
 
 
 def get_run(run_id: str) -> Optional[dict[str, Any]]:
@@ -147,6 +171,7 @@ class TaskManager:
         password: Optional[str] = None,
         user_prompt: Optional[str] = None,
         security_validation: Optional[dict[str, Any]] = None,
+        owner_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """Create a new run via the organizer portal and store initial state."""
         run_data = await self._portal.start_run(task_id)
@@ -163,6 +188,7 @@ class TaskManager:
         _set_run(run_id, {
             "run_id": run_id,
             "task_id": task_id,
+            "owner_id": owner_id,
             "portal_url": effective_portal_url,
             "website_url": effective_portal_url,
             # In-memory only: NEVER logged or serialized to responses
@@ -170,6 +196,8 @@ class TaskManager:
             "_password": effective_password,
             "task_request": effective_task_request,
             "status": "started",
+            "verified": False,
+            "verification_evidence": None,
             "step": 0,
             "current_action": None,
             "plan": None,
@@ -226,14 +254,40 @@ class TaskManager:
         username: str = "",
         password: str = "",
         user_approved: bool = False,
+        owner_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Create a new execution session for JARVIS dashboard.
-        Validates URL & prompt, creates run state in TaskManager, and returns immediately.
+        Validates URL & prompt, enforces per-user concurrency caps, creates run state in TaskManager,
+        and never lets a client-supplied boolean bypass security review or consequential-action approval.
         """
         effective_url = website_url.strip()
         effective_prompt = instruction.strip()
         run_id = f"jv_{uuid.uuid4().hex[:8]}"
+
+        # Client booleans are never authoritative proof of approval
+        _ignored_client_approval = bool(user_approved)
+        user_approved = False
+
+        # Per-user concurrent active task limit
+        if owner_id:
+            max_conc = max(1, int(getattr(settings, "MAX_CONCURRENT_TASKS_PER_USER", 3)))
+            active_statuses = {"started", "running", "needs_approval", "paused", "waiting_manual_auth", "waiting_clarification"}
+            active_count = sum(
+                1 for r in _runs.values()
+                if str(r.get("owner_id") or "") == str(owner_id)
+                and str(r.get("status") or "").lower() in active_statuses
+            )
+            if active_count >= max_conc:
+                return {
+                    "task_id": run_id,
+                    "run_id": run_id,
+                    "status": "rate_limited",
+                    "lifecycle_status": "blocked",
+                    "message": f"Concurrent task limit reached ({max_conc} active tasks max). Stop or finish a task first.",
+                    "allowed": False,
+                    "reason": "Too many concurrent active tasks for this user.",
+                }
 
         # Step 1: Pre-Execution Security Validation
         if username or password:
@@ -359,6 +413,8 @@ class TaskManager:
                 intent_label if is_consequential
                 else ("navigate_external_site" if is_review_site else "consequential_action")
             )
+            now_dt = datetime.now(tz=timezone.utc)
+            ttl_sec = max(5, int(getattr(settings, "APPROVAL_TIMEOUT_SECONDS", 300)))
             pending_approval_info = {
                 "approval_request_id": approval_request_id,
                 "run_id": run_id,
@@ -369,7 +425,8 @@ class TaskManager:
                 "expected_result": f"Authorize JARVIS to proceed with: {chosen_action}",
                 "reason": consequential_reason,
                 "description": f"Approval required before proceeding: {consequential_reason}",
-                "created_at": datetime.now(tz=timezone.utc).isoformat(),
+                "created_at": now_dt.isoformat(),
+                "expires_at": (now_dt + timedelta(seconds=ttl_sec)).isoformat(),
             }
             _persistence.save_approval_request(
                 approval_request_id=approval_request_id,
@@ -383,12 +440,15 @@ class TaskManager:
         _set_run(run_id, {
             "run_id": run_id,
             "task_id": run_id,
+            "owner_id": owner_id,
             "portal_url": effective_url,
             "website_url": effective_url,
             "_username": username,
             "_password": password,
             "task_request": effective_prompt,
-            "user_approved": user_approved,
+            "user_approved": False,
+            "verified": False,
+            "verification_evidence": None,
             "status": initial_status,
             "lifecycle_status": "waiting_for_approval" if initial_status == "needs_approval" else "pending",
             "step": 0,
@@ -457,6 +517,20 @@ class TaskManager:
 
     # ── Phase 2: Execute Agent Workflow ───────────────────────────────────────
 
+    _bg_tasks: set[asyncio.Task] = set()
+
+    async def spawn_execute(self, run_id: str) -> None:
+        """Schedule execute(run_id) as an independent event-loop task so HTTP responses finish immediately."""
+        async def _runner() -> None:
+            try:
+                await self.execute(run_id)
+            except Exception as exc:
+                logger.exception("Unhandled background execution error for %s: %s", run_id, exc)
+
+        task = asyncio.create_task(_runner())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
     async def execute(self, run_id: str, browser: Optional[BrowserService] = None) -> dict[str, Any]:
         """Start the asynchronous agent workflow for the given run_id."""
         run = get_run(run_id)
@@ -471,8 +545,24 @@ class TaskManager:
         active_browser = browser or BrowserService()
         run["browser"] = active_browser
 
+        deadline_sec = max(30, int(getattr(settings, "TASK_DEADLINE_SECONDS", 600)))
         try:
-            await self._run_workflow(run_id, run, active_browser)
+            async with asyncio.timeout(deadline_sec):
+                await self._run_workflow(run_id, run, active_browser)
+        except TimeoutError:
+            msg = f"Task execution deadline exceeded ({deadline_sec}s)."
+            logger.warning("Workflow deadline exceeded for run_id=%s (%ds)", run_id, deadline_sec)
+            _update_run(
+                run_id,
+                status="failed",
+                error=msg,
+                result_status="not_done",
+                result_summary=msg,
+                verified=False,
+                verification_evidence=msg,
+            )
+            self._emit_event(run_id, event_type="error", title="Execution Deadline Exceeded", details={"error": msg})
+            log_action(run_id, run.get("step", 0), "workflow_timeout", reason=msg)
         except Exception as exc:
             logger.error("Workflow failed unexpectedly for run_id=%s: %s", run_id, exc, exc_info=True)
             _update_run(
@@ -481,6 +571,8 @@ class TaskManager:
                 error=str(exc),
                 result_status="not_done",
                 result_summary=f"Execution error: {exc}",
+                verified=False,
+                verification_evidence=f"Execution error: {exc}",
             )
             self._emit_event(
                 run_id,
@@ -497,32 +589,44 @@ class TaskManager:
                 pass
         finally:
             if owns_browser:
-                try:
-                    await active_browser.close()
-                except Exception:
-                    pass
-                run["browser"] = None
+                async with _get_browser_lock(run_id):
+                    try:
+                        await active_browser.close()
+                    except Exception:
+                        pass
+                    run["browser"] = None
             _update_run(run_id, browser_resumable=False, paused=False, manual_intervention=None)
             final_rep = self.build_detailed_report(run_id)
             if final_rep:
                 _update_run(run_id, final_report=final_rep)
+            _browser_locks.pop(run_id, None)
 
         return get_run(run_id) or {}
 
     def _emit_event(self, run_id: str, event_type: str, title: str, details: dict[str, Any]) -> None:
-        """Append an event to the run's real-time event log."""
+        """Append a redacted event to a bounded per-run event buffer with monotonic sequence IDs."""
         run = get_run(run_id)
         if not run:
             return
+        extra_secrets: set[str] = set()
+        for sk in ("_username", "_password", "password", "username"):
+            sv = run.get(sk)
+            if isinstance(sv, str) and len(sv) >= 4:
+                extra_secrets.add(sv)
         events = run.setdefault("events", [])
+        seq = int(run.get("_event_seq") or (events[-1].get("id", 0) if events else 0)) + 1
+        run["_event_seq"] = seq
         event = {
-            "id": len(events) + 1,
+            "id": seq,
             "timestamp": datetime.now(tz=timezone.utc).isoformat(),
             "type": event_type,
-            "title": title,
-            "details": details,
+            "title": redact_sensitive(title, extra_secrets=extra_secrets or None),
+            "details": redact_sensitive(details, extra_secrets=extra_secrets or None),
         }
         events.append(event)
+        max_events = max(50, int(getattr(settings, "MAX_EVENTS_PER_RUN", 500)))
+        if len(events) > max_events:
+            del events[: len(events) - max_events]
         _update_run(run_id, updated_at=event["timestamp"])
 
     def _initialize_subgoals(self, plan: TaskPlan, task_request: str) -> list[SubGoal]:
@@ -549,7 +653,10 @@ class TaskManager:
         ])
 
         if plan.subgoals and domains_detected == 0:
-            return [sg if isinstance(sg, SubGoal) else SubGoal(**sg) for sg in plan.subgoals]
+            return [
+                sg.model_copy(deep=True) if isinstance(sg, SubGoal) else SubGoal(**sg)
+                for sg in plan.subgoals
+            ]
 
         # If 2 or more distinct domains are in the request, decompose into independent milestone subgoals
         if domains_detected >= 2:
@@ -708,17 +815,6 @@ class TaskManager:
                 or callable(fn) and type(fn).__name__ == "AsyncMock"
             )
 
-        def _callable_accepts(fn: Any, param_name: str) -> bool:
-            if type(fn).__name__ in {"AsyncMock", "MagicMock", "Mock"}:
-                return True
-            try:
-                sig = inspect.signature(fn)
-                return param_name in sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                )
-            except Exception:
-                return False
-
         requested_urls = re.findall(r"https?://[^\s,;\"')>]+", task_request)
         requested_hosts = []
         for u in requested_urls:
@@ -739,7 +835,8 @@ class TaskManager:
         next_step("llm_parse_request", reason="Analyzing task instruction into structured execution plan")
         self._emit_event(run_id, "nlu_planning", "Analyzing Request", {"prompt": task_request})
         try:
-            plan: TaskPlan = await self._llm.parse_task_request(task_request)
+            raw_plan: TaskPlan = await self._llm.parse_task_request(task_request)
+            plan: TaskPlan = raw_plan.model_copy(deep=True) if hasattr(raw_plan, "model_copy") else raw_plan
         except LLMServiceError as exc:
             next_step("llm_failed", reason=str(exc), result="error")
             _update_run(run_id, status="failed", lifecycle_status="failed", result_status="not_done", result_summary=f"NLU planning failed: {exc}")
@@ -763,6 +860,10 @@ class TaskManager:
             "subgoals": [sg.model_dump() for sg in subgoals],
             "constraints": plan.constraints,
         })
+
+        # Honor stop or pre-execution denial received during planning before launching Chromium
+        if run.get("_stop_requested") or str(run.get("status") or "").lower() in TERMINAL_STATES or run.get("_approval_decision") is False:
+            return
 
         # ── 2. Browser: Launch & Navigate Immediately (Requirement 4: initialize browser session) ──
         next_step("browser_start", reason="Launching Chromium automation session")
@@ -823,6 +924,10 @@ class TaskManager:
             log_action(run_id, step, "navigation_failed", target=portal_url, reason=str(nav_exc))
             if _is_external_task(task_id):
                 await self._report.submit(run_id, task_id, "not_done", summary)
+            return
+
+        # Honor stop or pre-execution denial received during initial navigation
+        if run.get("_stop_requested") or str(run.get("status") or "").lower() in TERMINAL_STATES or run.get("_approval_decision") is False:
             return
 
         # Check if pre-execution review or initial approval is pending (Requirement 4)
@@ -950,6 +1055,7 @@ class TaskManager:
         MAX_STEPS = getattr(settings, "MAX_STEPS", 25)
         executed_actions_count = 0
         is_completed = False
+        loop_aborted = False
         consecutive_actions: list[tuple[str, str]] = []
 
         while executed_actions_count < MAX_STEPS and not is_completed:
@@ -1047,6 +1153,39 @@ class TaskManager:
                         snippet = page_text.strip()[:12000]
                         if not visited_texts or visited_texts[-1] != snippet:
                             visited_texts.append(snippet)
+
+            # Detect mid-workflow manual sign-in wall (e.g. /ap/signin or /signin when no credentials were given)
+            if not username and not password and executed_actions_count >= 2:
+                url_low_chk = cur_url.lower()
+                initial_low = portal_url.lower()
+                moved_to_signin = (
+                    any(seg in url_low_chk for seg in ("/ap/signin", "/signin", "/auth/login", "/accounts/login"))
+                    and url_low_chk.split("?")[0] != initial_low.split("?")[0]
+                )
+                if moved_to_signin and any(k in page_text.lower() for k in ("sign in", "log in", "password", "mobile number", "email")):
+                    signin_msg = "Website requested account sign-in to proceed (e.g. checkout/order auth). Please sign in via visible Chromium, then click Resume."
+                    next_step("manual_auth_signin", reason=signin_msg, result="paused")
+                    resumed_ok, _, new_url, new_struct, new_text = await self._wait_for_manual_intervention(
+                        run_id,
+                        run,
+                        browser,
+                        kind="manual_auth",
+                        reason=signin_msg,
+                        cur_url=cur_url,
+                        subgoal_id=active_sg.id if active_sg else None,
+                        require_auth_check=True,
+                        next_step_cb=next_step,
+                    )
+                    if not resumed_ok:
+                        return
+                    if new_struct:
+                        page_structure = new_struct
+                    if new_text:
+                        page_text = new_text
+                    if new_url:
+                        cur_url = new_url
+                        if cur_url not in visited_urls:
+                            visited_urls.append(cur_url)
 
             cur_title = page_structure.get("title") or ""
             prev_url = run.get("current_url")
@@ -1156,11 +1295,62 @@ class TaskManager:
                 "is_task_complete": decision.is_task_complete,
             })
 
-            # Loop detection (Requirement 24)
-            action_key = (decision.action_type, str(decision.target_element or ""))
+            # Auto-submit duplicate search-box fills instead of triggering a premature loop abort
+            if decision.action_type in {"fill", "fill_field", "fill_form"}:
+                cand_tgt = str(decision.target_element or "")
+                cand_val = str(decision.target_value or "")
+                dom_el = next((e for e in page_structure.get("elements", []) if e.get("id") == cand_tgt), None)
+                already_filled = (
+                    run.get("_last_filled") == (cand_tgt, cand_val)
+                    or (dom_el and cand_val and (dom_el.get("value_preview") or "").strip().lower() == cand_val.strip().lower())
+                )
+                if already_filled:
+                    el_meta_str = " ".join([
+                        cand_tgt,
+                        str((dom_el or {}).get("text") or ""),
+                        str((dom_el or {}).get("placeholder") or ""),
+                        str((dom_el or {}).get("aria_label") or ""),
+                        str((dom_el or {}).get("name") or ""),
+                        str((dom_el or {}).get("role") or ""),
+                        str((dom_el or {}).get("type") or ""),
+                    ]).lower()
+                    is_search_box = (
+                        "search" in el_meta_str
+                        or "query" in el_meta_str
+                        or (dom_el or {}).get("role") == "searchbox"
+                        or (dom_el or {}).get("type") == "search"
+                    )
+                    if is_search_box:
+                        logger.info("Duplicate fill_field on populated search box '%s'; auto-submitting search via Enter.", cand_tgt)
+                        self._emit_event(run_id, "auto_submit_search", "Submitting Populated Search Input", {
+                            "target": cand_tgt,
+                            "value": cand_val,
+                        })
+                        decision = StepActionDecision(
+                            action_type="press_key",
+                            target_element=cand_tgt,
+                            target_value="Enter",
+                            reasoning=f"Search field '{cand_tgt}' already contains '{cand_val}'. Pressing Enter to submit search.",
+                            subgoal_id=decision.subgoal_id,
+                        )
+
+            # Loop detection (Requirement 24): scope to URL + resolved element signature since elem_N IDs reset on navigation
+            tgt_str = str(decision.target_element or "")
+            resolved_dom = next((e for e in page_structure.get("elements", []) if e.get("id") == tgt_str), None)
+            resolved_label = ""
+            if resolved_dom:
+                resolved_label = str(
+                    resolved_dom.get("text")
+                    or resolved_dom.get("aria_label")
+                    or resolved_dom.get("placeholder")
+                    or resolved_dom.get("href")
+                    or ""
+                ).strip()[:80]
+            action_key = (cur_url or "", decision.action_type, tgt_str, resolved_label)
             recent_same = [k for k in consecutive_actions[-2:] if k == action_key]
             if len(recent_same) >= 2:
                 logger.warning("Repetitive action loop detected: %s executed consecutively", action_key)
+                loop_aborted = True
                 next_step(
                     "loop_detected",
                     target=decision.action_type,
@@ -1226,17 +1416,18 @@ class TaskManager:
                 else:
                     continue
 
-            # Navigation clicks: clicking a menu/nav link (e.g. "Fees", "Electives", "Home") just to browse/view is NOT an irreversible action
-            nav_tabs = {"fees", "electives", "home", "attendance", "leave", "messages", "profile", "logout", "timetable", "my timetable"}
-            is_nav_click = (
-                (target_raw.strip().lower() in nav_tabs or target_resolved_text.strip().lower() in nav_tabs)
-                and not any(action_kw in target_str or action_kw in reasoning_str for action_kw in ["confirm payment", "submit payment", "initiate payment", "make payment", "pay now", "pay amount", "drop", "delete", "register course", "enroll course"])
-            )
-
-            is_target_sensitive = not is_nav_click and (
-                any(term in target_str or term in reasoning_str for term in [
-                    "pay", "fee", "payment", "enroll", "register", "delete", "cancel", "drop"
-                ]) or (decision.action_type == "submit_form" and any(term in reasoning_str for term in ["pay", "fee", "enroll", "register"]))
+            # Shared consequential-action classification (identical to manual action gateway)
+            nav_tabs = {
+                "fees", "electives", "home", "attendance", "leave", "messages", "profile",
+                "logout", "timetable", "my timetable", "cart", "go to cart", "add to cart",
+                "your orders", "orders", "delivering to", "go", "search",
+            }
+            is_sensitive_action, _ = self._classify_action_sensitivity(
+                decision.action_type,
+                target_raw,
+                reasoning_str,
+                page_structure,
+                is_irreversible_hint=decision.is_irreversible,
             )
 
             # Strict single-use target/action/url-bound approval check (no broad term or blanket click reuse)
@@ -1300,18 +1491,14 @@ class TaskManager:
                 if not target_exists_on_page:
                     logger.info("Click target '%s' is not an interactive element on current page. Skipping approval pause.", decision.target_element)
 
-            requires_human_approval = not is_already_approved and target_exists_on_page and (
-                decision.is_irreversible or self._approval.is_irreversible(decision.action_type) or (
-                    decision.action_type in {"click", "submit_form"} and is_target_sensitive
-                )
-            )
+            requires_human_approval = not is_already_approved and target_exists_on_page and is_sensitive_action
 
             is_destructive_op = (
                 requires_human_approval
                 or bool(decision.is_irreversible)
                 or self._approval.is_irreversible(decision.action_type)
                 or (decision.action_type in DESTRUCTIVE_ACTION_TYPES)
-                or (decision.action_type in {"click", "submit_form"} and is_target_sensitive)
+                or (decision.action_type in {"click", "submit_form"} and is_sensitive_action)
             )
             dest_key = (decision.action_type.lower(), str(decision.target_element or "").strip().lower(), cur_url)
             if is_destructive_op and dest_key in attempted_destructive and not grant_matches:
@@ -1350,7 +1537,9 @@ class TaskManager:
                 run.pop("_single_use_grant", None)
                 approval_req_id = str(uuid.uuid4())
 
-                # Set waiting_for_approval and notify frontend workspace
+                # Set waiting_for_approval and notify frontend workspace (with explicit expiry timestamp)
+                now_dt = datetime.now(tz=timezone.utc)
+                ttl_sec = max(5, int(getattr(settings, "APPROVAL_TIMEOUT_SECONDS", 300)))
                 pending_info = {
                     "approval_request_id": approval_req_id,
                     "run_id": run_id,
@@ -1361,7 +1550,8 @@ class TaskManager:
                     "expected_result": decision.expected_result or "",
                     "reason": decision.reasoning,
                     "description": action_desc,
-                    "created_at": datetime.now(tz=timezone.utc).isoformat(),
+                    "created_at": now_dt.isoformat(),
+                    "expires_at": (now_dt + timedelta(seconds=ttl_sec)).isoformat(),
                 }
                 _update_run(
                     run_id,
@@ -1559,7 +1749,12 @@ class TaskManager:
             run["_last_action_error"] = ""
             safe_hist_val = val if act_type in {"fill_form", "fill_field", "fill", "select_option", "scroll", "press_key"} else None
             next_step(f"execute_{act_type}", target=target, value=safe_hist_val, reason=decision.reasoning)
-            act_success = await self._dispatch_browser_action(browser, act_type, target, val, run)
+            async with _get_browser_lock(run_id):
+                act_success = await self._dispatch_browser_action(browser, act_type, target, val, run)
+            if act_success and act_type in {"fill_form", "fill_field", "fill"}:
+                run["_last_filled"] = (target, val)
+            elif act_success and act_type in {"click", "press_key", "submit_form", "navigate"}:
+                run.pop("_last_filled", None)
 
             if is_destructive_op:
                 attempted_destructive.add(dest_key)
@@ -1670,7 +1865,10 @@ class TaskManager:
             post_text = (await browser.get_page_text()).lower()
             payment_observed = any(term in post_text for term in [
                 "payment successful", "paid successfully", "receipt no", "transaction id",
-                "payment has been confirmed", "payment completed", "receipt generated", "payment receipt", "fee payment has been confirmed"
+                "payment has been confirmed", "payment completed", "receipt generated",
+                "payment receipt", "fee payment has been confirmed",
+                "order placed", "order confirmed", "thank you for your order",
+                "thank you, your order", "booking confirmed", "confirmation number",
             ])
             if payment_observed:
                 run["_payment_completed"] = True
@@ -1695,10 +1893,12 @@ class TaskManager:
                     sg.completed = True
                     sg.status = "completed"
                     sg.verification_evidence = "Nonzero file verified on disk"
-                elif ("pay" in sg_d or "fee" in sg_d) and (payment_observed or any(term in post_text for term in ["paid", "receipt", "successful", "transaction"])):
+                elif ("pay" in sg_d or "fee" in sg_d or "purchase" in sg_d or "order" in sg_d or "checkout" in sg_d or "booking" in sg_d) and (
+                    payment_observed or (("pay" in sg_d or "fee" in sg_d) and any(term in post_text for term in ["paid", "receipt", "successful", "transaction"]))
+                ):
                     sg.completed = True
                     sg.status = "completed"
-                    sg.verification_evidence = "Payment confirmation observed"
+                    sg.verification_evidence = "Order/payment confirmation observed"
                 elif ("register" in sg_d or "enroll" in sg_d) and any(term in post_text for term in ["enrolled", "registered", "conf-"]):
                     sg.completed = True
                     sg.status = "completed"
@@ -1744,7 +1944,7 @@ class TaskManager:
                                 "result": "blocked",
                                 "reason": f"Cannot complete {sg.id} until prerequisite subgoal(s) {unmet} have verified evidence.",
                             })
-                        elif sg.required and any(tok in sg.description.lower() for tok in ("download", "pay", "register", "enroll", "leave", "attendance")) and not sg.verification_evidence:
+                        elif sg.required and any(tok in sg.description.lower() for tok in ("download", "pay", "register", "enroll", "leave", "attendance", "purchase", "order", "buy", "checkout", "booking")) and not sg.verification_evidence:
                             sg.status = "pending"
                         else:
                             sg.completed = True
@@ -1812,7 +2012,11 @@ class TaskManager:
 
                 if decision.reasoning:
                     run["_final_report_text"] = decision.reasoning
-                strict_domains = {"download", "file", "pay", "fee", "register", "enroll", "attendance", "leave", "approval"}
+                strict_domains = {
+                    "download", "file", "pay", "fee", "register", "enroll",
+                    "attendance", "leave", "approval", "purchase", "order",
+                    "buy", "checkout", "booking",
+                }
                 _non_domain_exts = (".pdf", ".png", ".jpg", ".jpeg", ".gif", ".css", ".js", ".py", ".txt", ".json", ".csv")
                 for sg in subgoals:
                     sg_d_low = sg.description.lower()
@@ -1826,6 +2030,18 @@ class TaskManager:
                         sg.completed = True
                         sg.status = "completed"
                         sg.verification_evidence = decision.reasoning or "Verified by agent"
+                if run.get("_payment_completed"):
+                    for sg in subgoals:
+                        if sg.completed:
+                            continue
+                        completed_map = {s.id: s.completed for s in subgoals}
+                        if sg.dependencies and any(not completed_map.get(dep_id, False) for dep_id in sg.dependencies):
+                            continue
+                        sg_d_low = sg.description.lower()
+                        if any(k in sg_d_low for k in ("pay", "fee", "purchase", "order", "buy", "checkout", "booking")):
+                            sg.completed = True
+                            sg.status = "completed"
+                            sg.verification_evidence = "Order/payment confirmation observed"
                 _update_run(run_id, subgoals=[sg.model_dump() for sg in subgoals])
 
                 uncompleted_required = [sg for sg in subgoals if sg.required and not sg.completed]
@@ -1866,6 +2082,8 @@ class TaskManager:
             report_text=run.get("_final_report_text", ""),
             visited_texts=visited_texts,
             visited_urls=visited_urls,
+            subgoals=[sg.model_dump() for sg in subgoals],
+            loop_aborted=loop_aborted,
         )
 
         try:
@@ -1898,6 +2116,8 @@ class TaskManager:
             lifecycle_status=lifecycle_final,
             result_status=result_status,
             result_summary=summary,
+            verified=bool(verified),
+            verification_evidence=str(verify_reason),
             extracted_data=run.get("extracted_data", []),
             actions_history=actions_history,
             visited_urls=visited_urls,
@@ -1927,6 +2147,8 @@ class TaskManager:
             elif action_type == "scroll":
                 return await browser.scroll(value or target or "down")
             elif action_type == "press_key":
+                if _callable_accepts(browser.press_key, "target"):
+                    return await browser.press_key(value or "Enter", target=target or None)
                 return await browser.press_key(value or target or "Enter")
             elif action_type == "go_back":
                 return await browser.go_back()
@@ -2039,12 +2261,17 @@ class TaskManager:
         report_text: str = "",
         visited_texts: Optional[list[str]] = None,
         visited_urls: Optional[list[str]] = None,
+        subgoals: Optional[list[dict[str, Any]]] = None,
+        loop_aborted: bool = False,
         _allow_legacy_unit_stub: bool = False,
     ) -> tuple[bool, str]:
         """
         Intent-specific independent verification (JARVIS Section 10).
         Generic LLM completion flags or empty metadata are NEVER trusted alone.
         """
+        if loop_aborted and not _allow_legacy_unit_stub:
+            return False, "Verification failed: execution aborted after repeating the same action without completing the goal."
+
         lower_text = (final_text or "").lower()
         combined_raw = "\n".join(visited_texts or []) + "\n" + (final_text or "")
         combined_lower = combined_raw.lower()
@@ -2062,18 +2289,17 @@ class TaskManager:
             if not raw_path:
                 return False
             p_obj = Path(raw_path)
-            if ".." in p_obj.parts:
+            if ".." in p_obj.parts or p_obj.is_symlink():
                 return False
             resolved = p_obj.resolve()
             if not resolved.is_file() or resolved.stat().st_size <= 0:
                 return False
-            import tempfile
-            allowed_roots = [
-                Path("downloads").resolve(),
-                (Path(__file__).resolve().parent.parent / "downloads").resolve(),
-                Path(tempfile.gettempdir()).resolve(),
-            ]
-            return any(resolved == root or root in resolved.parents for root in allowed_roots)
+            downloads_root = Path(getattr(settings, "DOWNLOADS_DIRECTORY", "downloads")).resolve()
+            if _allow_legacy_unit_stub:
+                import tempfile
+                allowed_roots = [downloads_root, Path(tempfile.gettempdir()).resolve()]
+                return any(resolved == root or root in resolved.parents for root in allowed_roots)
+            return downloads_root in resolved.parents
 
         # 0. Compound multi-goal verification (e.g. pay fee AND download hall ticket - Issue D)
         if re.search(r"\b(pay|fee)\b", lower_request) and re.search(r"\b(download|hall\s*ticket|admit\s*card)\b", lower_request):
@@ -2105,17 +2331,41 @@ class TaskManager:
 
             return False, "Download verification failed: No downloaded file with non-empty content was verified on disk in permitted downloads directory."
 
-        # 2. Payment / Booking / Order confirmation verification
-        if intent == "pay_fee" or bool(re.search(r"\b(pay\s+(?:my\s+)?(?:pending\s+)?(?:hostel|exam(?:ination)?|semester|tuition)?\s*fees?|make\s+(?:a\s+)?payment|complete\s+checkout|confirm\s+booking)\b", lower_request)):
+        # 2. Payment / Order / Purchase / Booking confirmation verification
+        is_read_only_shopping = bool(re.search(r"\b(check\s+price|show\s+price|compare\s+price|view\s+cart|check\s+order|track\s+order|just\s+search|search\s+only|do\s+not\s+buy|don't\s+buy|do\s+not\s+order)\b", lower_request))
+        is_order_or_payment = (
+            intent in {"pay_fee", "purchase_or_book", "ecommerce_or_booking", "place_order", "buy_product"}
+            or bool(re.search(
+                r"\b(pay\s+(?:my\s+)?(?:pending\s+)?(?:hostel|exam(?:ination)?|semester|tuition)?\s*fees?"
+                r"|make\s+(?:a\s+)?payment|complete\s+checkout|confirm\s+booking"
+                r"|place\s+(?:an?\s+|the\s+|my\s+)?order|cash\s+on\s+delivery)\b",
+                lower_request,
+            ))
+            or (
+                not is_read_only_shopping
+                and bool(re.search(r"\b(order|buy|purchase)\b", lower_request))
+            )
+        )
+        if is_order_or_payment:
             payment_confirmations = [
                 "payment successful", "transaction successful", "receipt generated",
                 "payment confirmed", "payment id", "transaction id", "paid successfully",
-                "order placed", "order confirmed", "thank you for your order", "receipt no",
-                "booking confirmed", "confirmation number"
+                "order placed", "order confirmed", "thank you for your order", "thank you, your order",
+                "receipt no", "booking confirmed", "confirmation number", "order confirmation",
             ]
             if any(term in lower_text for term in payment_confirmations):
-                return True, "Payment/booking confirmed: Transaction receipt or confirmation ID detected."
-            return False, "Payment/booking verification failed: No confirmation receipt or transaction ID was observed on the page."
+                return True, "Payment/order confirmed: Confirmation notice, receipt, or transaction ID observed."
+            return False, "Order/payment verification failed: No checkout confirmation, receipt, or order confirmation was observed on the website."
+
+        # 2b. Uncompleted required subgoals cannot pass generic verification
+        if subgoals and not _allow_legacy_unit_stub:
+            incomplete_req = [
+                sg for sg in subgoals
+                if isinstance(sg, dict) and sg.get("required", True) and not sg.get("completed")
+            ]
+            if incomplete_req:
+                pending_names = "; ".join(str(sg.get("description") or sg.get("id")) for sg in incomplete_req[:3])
+                return False, f"Task incomplete: {len(incomplete_req)} required subgoal(s) remain uncompleted ({pending_names})."
 
         # 3. Elective registration verification (Section H: exact course code verification)
         if intent == "register_elective" or ("register" in lower_request and "elective" in lower_request) or re.search(r"\benroll\b", lower_request):
@@ -2247,14 +2497,16 @@ class TaskManager:
     def get_status(self, run_id: str) -> Optional[dict[str, Any]]:
         return get_run(run_id)
 
-    def list_history(self, limit: int = 100) -> list[dict[str, Any]]:
-        """Return sanitized task history (live + persisted SQLite), zero credentials."""
+    def list_history(self, limit: int = 100, owner_id: Optional[str] = None) -> list[dict[str, Any]]:
+        """Return sanitized task history (live + persisted SQLite), scoped strictly to owner_id when provided."""
         seen: dict[str, dict[str, Any]] = {}
-        for persisted in _persistence.list_runs(limit=limit):
+        for persisted in _persistence.list_runs(limit=limit, owner_id=owner_id):
             rid = persisted.get("run_id") or persisted.get("task_id")
             if rid:
                 seen[rid] = dict(persisted)
         for rid, live in _runs.items():
+            if owner_id is not None and str(live.get("owner_id") or "") != str(owner_id):
+                continue
             seen[rid] = dict(live)
 
         sanitized: list[dict[str, Any]] = []
@@ -2273,9 +2525,11 @@ class TaskManager:
                 "current_url": row.get("current_url") or row.get("website_url") or "",
                 "result_status": row.get("result_status"),
                 "result_summary": row.get("result_summary"),
+                "verified": bool(row.get("verified", False)),
+                "verification_evidence": row.get("verification_evidence"),
                 "error": row.get("error"),
                 "downloaded_files": row.get("downloaded_files") or [],
-                "extracted_data": row.get("extracted_data") or [],
+                "extracted_data": redact_sensitive(row.get("extracted_data") or []),
                 "subgoals": subgoals,
                 "failed_actions": row.get("failed_actions") or [],
                 "recovery_actions": row.get("recovery_actions") or [],
@@ -2300,22 +2554,27 @@ class TaskManager:
         if not run:
             return None
 
-        # 1. Try active live browser
+        # 1. Try active live browser without racing an in-flight action
         browser: Optional[BrowserService] = run.get("browser")
-        if browser:
+        lock = _get_browser_lock(run_id)
+        if browser and not lock.locked():
             try:
-                data = await browser.take_screenshot_bytes()
-                if data:
-                    return data
+                async with asyncio.timeout(2.0):
+                    async with lock:
+                        data = await browser.take_screenshot_bytes()
+                        if data:
+                            return data
             except Exception:
                 pass
 
-        # 2. Try saved screenshot file on disk
+        # 2. Try saved screenshot file on disk (strictly within LOG_DIRECTORY)
         shot_path = run.get("latest_screenshot_path")
-        if shot_path and os.path.exists(shot_path):
+        if shot_path:
             try:
-                with open(shot_path, "rb") as f:
-                    return f.read()
+                log_root = Path(settings.LOG_DIRECTORY).resolve()
+                resolved_shot = Path(shot_path).resolve()
+                if log_root in resolved_shot.parents and resolved_shot.is_file():
+                    return resolved_shot.read_bytes()
             except Exception:
                 pass
 
@@ -2355,6 +2614,42 @@ class TaskManager:
                 "success": False,
                 "message": "Approval request ID mismatch or expired.",
             }
+
+        # Enforce approval token expiry
+        expires_at = pending.get("expires_at")
+        if expires_at:
+            try:
+                exp_dt = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                if datetime.now(tz=timezone.utc) > exp_dt:
+                    req_exp_id = expected_req_id or str(uuid.uuid4())
+                    _persistence.save_approval_request(
+                        approval_request_id=req_exp_id,
+                        run_id=run_id,
+                        action=pending.get("action", ""),
+                        description=pending.get("description", pending.get("reason", "")),
+                        status="expired",
+                        approved=False,
+                    )
+                    run["pending_approval"] = None
+                    _update_run(
+                        run_id,
+                        pending_approval=None,
+                        status="not_done",
+                        lifecycle_status="failed",
+                        result_status="not_done",
+                        result_summary="Approval request expired before decision.",
+                    )
+                    ev: Optional[asyncio.Event] = run.get("_approval_event")
+                    if isinstance(ev, asyncio.Event):
+                        ev.set()
+                    return {
+                        "success": False,
+                        "message": f"Approval request '{req_exp_id}' has expired.",
+                    }
+            except Exception:
+                pass
 
         req_id = expected_req_id or str(uuid.uuid4())
         existing_expected = _persistence.get_approval_request(req_id)
@@ -2795,11 +3090,13 @@ class TaskManager:
             "pause_request_id": active_pid,
         }
 
-    async def retry_safe_task(self, source_run_id: str) -> dict[str, Any]:
+    async def retry_safe_task(self, source_run_id: str, owner_id: Optional[str] = None) -> dict[str, Any]:
         """Start a fresh safe re-run from an existing non-running run without reusing secrets or bypassing approvals."""
         src = get_run(source_run_id)
         if not src:
             return {"success": False, "status_code": 404, "message": f"Source task '{source_run_id}' not found."}
+        if owner_id is not None and str(src.get("owner_id") or "") != str(owner_id):
+            return {"success": False, "status_code": 403, "message": "Not authorized to retry this task."}
         if str(src.get("status") or "").lower() in {"running", "needs_approval", "waiting_manual_auth", "paused"}:
             return {"success": False, "status_code": 409, "message": "Cannot retry a task that is still active or paused."}
 
@@ -2815,6 +3112,7 @@ class TaskManager:
             username="",
             password="",
             user_approved=False,
+            owner_id=owner_id or src.get("owner_id"),
         )
         return {"success": True, **session}
 
@@ -2868,11 +3166,13 @@ class TaskManager:
         if str(run.get("status") or "").lower() not in {"completed", "done"} and not limitations:
             limitations.append(f"Task terminated with status '{run.get('status')}'.")
 
-        return {
+        return redact_sensitive({
             "run_id": run_id,
             "instruction": run.get("task_request", ""),
             "status": run.get("status", ""),
             "lifecycle_status": run.get("lifecycle_status", ""),
+            "verified": bool(run.get("verified", False)),
+            "verification_summary": run.get("verification_evidence") or "",
             "summary": run.get("result_summary") or "",
             "websites_visited": visited,
             "actions_performed": safe_actions,
@@ -2885,7 +3185,7 @@ class TaskManager:
             "recovery_actions": run.get("recovery_actions", []),
             "limitations": limitations,
             "generated_at": datetime.now(tz=timezone.utc).isoformat(),
-        }
+        })
 
     @staticmethod
     def render_report_markdown(report: dict[str, Any]) -> str:
@@ -2939,57 +3239,301 @@ class TaskManager:
         lines.extend([f"- {l}" for l in lims] if lims else ["- None reported."])
         return "\n".join(lines) + "\n"
 
+    def _classify_action_sensitivity(
+        self,
+        action_type: str,
+        target: str,
+        reasoning: str,
+        page_structure: dict[str, Any],
+        is_irreversible_hint: bool = False,
+    ) -> tuple[bool, str]:
+        """Single authoritative consequential-action classifier shared by AI and manual execution."""
+        target_raw = str(target or "")
+        target_resolved_text = target_raw
+        if re.match(r"^elem_\d+$", target_raw):
+            for el in (page_structure or {}).get("elements", []):
+                if el.get("id") == target_raw:
+                    target_resolved_text = f"{el.get('text', '')} {el.get('name', '')} {el.get('aria_label', '')} {target_raw}"
+                    break
+
+        target_str = f"{target_raw} {target_resolved_text}".lower()
+        reasoning_str = str(reasoning or "").lower()
+
+        nav_tabs = {
+            "fees", "electives", "home", "attendance", "leave", "messages", "profile",
+            "logout", "timetable", "my timetable", "cart", "go to cart", "add to cart",
+            "your orders", "orders", "delivering to", "go", "search",
+        }
+        target_cleaned = target_raw.strip().lower()
+        resolved_cleaned = target_resolved_text.strip().lower()
+        is_nav_click = (
+            (target_cleaned in nav_tabs or resolved_cleaned in nav_tabs or target_cleaned == "add to cart" or "add to cart" in target_str)
+            and not any(action_kw in target_str for action_kw in [
+                "confirm payment", "submit payment", "initiate payment", "make payment",
+                "pay now", "pay amount", "place your order", "place order", "buy now",
+                "proceed to buy", "proceed to checkout", "confirm order", "complete order",
+                "drop", "delete", "register course", "enroll course",
+            ])
+        )
+        sensitive_target_terms = [
+            "pay", "fee", "payment", "place order", "place your order", "buy now",
+            "proceed to buy", "proceed to checkout", "checkout", "confirm order",
+            "complete order", "complete purchase", "confirm booking", "submit payment",
+            "make payment", "pay on delivery", "cash on delivery", "use this payment method",
+            "enroll", "register", "delete", "cancel", "drop",
+        ]
+        explicit_payment_reasoning = bool(
+            re.search(
+                r"\b(initiate|submit|confirm|complete|finalize|execute|place)\s+(?:the\s+|your\s+)?(?:payment|order|purchase|checkout|transaction|registration|booking|leave)\b",
+                reasoning_str,
+            )
+        )
+        is_target_sensitive = not is_nav_click and (
+            any(re.search(rf"\b{re.escape(term)}\b", target_str) for term in sensitive_target_terms)
+            or (action_type == "click" and explicit_payment_reasoning)
+            or (action_type == "submit_form" and (
+                explicit_payment_reasoning or any(t in reasoning_str for t in ["pay", "fee", "enroll", "register", "checkout", "place order"])
+            ))
+        )
+        needs_approval = bool(
+            is_irreversible_hint
+            or self._approval.is_irreversible(action_type)
+            or (action_type in {"click", "submit_form"} and is_target_sensitive)
+        )
+        return needs_approval, target_resolved_text
+
+    async def execute_validated_action(
+        self,
+        run_id: str,
+        action_type: str,
+        target: str = "",
+        value: str = "",
+        *,
+        source: str = "manual",
+        actor_user_id: Optional[str] = None,
+        approval_request_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """
+        Shared validated execution gateway for human-requested browser actions.
+        Enforces task ownership, paused-state requirement, per-task browser lock,
+        action whitelist, URL validation, consequential-action single-use approval,
+        redacted audit logging, and post-action verification.
+        """
+        run = get_run(run_id)
+        if not run:
+            return {"success": False, "status_code": 404, "message": f"Run '{run_id}' not found."}
+
+        if actor_user_id is not None and str(run.get("owner_id") or "") != str(actor_user_id):
+            return {"success": False, "status_code": 403, "message": "Not authorized to act on this task."}
+
+        status_low = str(run.get("status") or "").lower()
+        if status_low in TERMINAL_STATES:
+            return {"success": False, "status_code": 409, "message": f"Task '{run_id}' is already finished ({status_low})."}
+
+        # Require the agent loop to be safely paused before manual browser interaction
+        if source == "manual":
+            is_safely_paused = bool(
+                run.get("paused")
+                or status_low in {"paused", "waiting_manual_auth", "waiting_clarification", "needs_approval"}
+            )
+            if not is_safely_paused:
+                return {
+                    "success": False,
+                    "status_code": 409,
+                    "message": "Pause the agent before issuing manual browser actions to avoid concurrent state conflicts.",
+                }
+
+        browser: Optional[BrowserService] = run.get("browser")
+        if not browser or not getattr(browser, "_page", None):
+            return {"success": False, "status_code": 409, "message": "Browser is not active or page is closed."}
+
+        task_request = str(run.get("task_request") or "")
+        act_type = str(action_type or "").strip().lower()
+        act_target = str(target or "").strip()
+        act_value = str(value or "")
+
+        # 1. Action whitelist & proposed-action safety check
+        action_sec = self._security.check_action_type(act_type, task_request or act_type)
+        if not action_sec.is_safe:
+            log_action(run_id, run.get("step", 0), "manual_action_blocked", target=act_type, reason=action_sec.reason, result="blocked")
+            return {"success": False, "status_code": 400, "message": f"Action blocked by security policy: {action_sec.reason}"}
+
+        prop_sec = self._security.check_proposed_action(f"{act_type}: {act_target}", task_request or f"user manual {act_type}")
+        if not prop_sec.is_safe:
+            log_action(run_id, run.get("step", 0), "manual_action_blocked", target=act_target, reason=prop_sec.reason, result="blocked")
+            return {"success": False, "status_code": 400, "message": f"Proposed action blocked by security policy: {prop_sec.reason}"}
+
+        async with _get_browser_lock(run_id):
+            if not browser.is_alive():
+                return {"success": False, "status_code": 409, "message": "Browser session closed or crashed."}
+
+            cur_url = await browser.get_current_url()
+            cur_struct = run.get("latest_dom") or {}
+            try:
+                cur_struct = await browser.extract_page_structure()
+                cur_url = cur_struct.get("url") or cur_url
+            except Exception:
+                pass
+
+            # 2. URL validation for navigation destinations
+            if act_type == "navigate" and act_target:
+                dest_url = urljoin(cur_url, act_target) if act_target.startswith("/") else act_target
+                if dest_url.lower().startswith(("http://", "https://")):
+                    url_check = self._security._url_validator.validate(dest_url)
+                    if url_check.status == "blocked":
+                        return {"success": False, "status_code": 400, "message": f"Blocked URL: {url_check.reason}"}
+                    if cur_url and cur_url.lower().startswith(("http://", "https://")):
+                        redir_check = self._security._url_validator.validate_redirect(cur_url, dest_url)
+                        if redir_check.status == "blocked":
+                            return {"success": False, "status_code": 400, "message": f"Blocked navigation redirect: {redir_check.reason}"}
+                elif re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", act_target):
+                    return {"success": False, "status_code": 400, "message": "Only HTTP and HTTPS navigation schemes are permitted."}
+
+            # 3. Shared consequential-action classification & single-use approval gate
+            needs_approval, resolved_label = self._classify_action_sensitivity(
+                act_type,
+                act_target,
+                f"Manual {act_type} on {resolved_target}" if (resolved_target := act_target) else f"Manual {act_type}",
+                cur_struct,
+            )
+            if needs_approval:
+                grant = run.get("_single_use_grant")
+                grant_matches = bool(
+                    isinstance(grant, dict)
+                    and grant.get("action") == act_type
+                    and str(grant.get("target") or "") == act_target
+                    and (not grant.get("website") or grant.get("website") == cur_url)
+                    and (not approval_request_id or grant.get("approval_request_id") == approval_request_id)
+                )
+                if not grant_matches:
+                    new_req_id = str(uuid.uuid4())
+                    now_dt = datetime.now(tz=timezone.utc)
+                    ttl_sec = max(5, int(getattr(settings, "APPROVAL_TIMEOUT_SECONDS", 300)))
+                    desc = f"Manual action '{act_type}' ({resolved_label}) on {cur_url} requires single-use approval."
+                    pending_info = {
+                        "approval_request_id": new_req_id,
+                        "run_id": run_id,
+                        "action": act_type,
+                        "target": act_target,
+                        "value": "",
+                        "website": cur_url,
+                        "expected_result": f"Execute user-requested '{act_type}' once.",
+                        "reason": desc,
+                        "description": desc,
+                        "created_at": now_dt.isoformat(),
+                        "expires_at": (now_dt + timedelta(seconds=ttl_sec)).isoformat(),
+                    }
+                    _persistence.save_approval_request(
+                        approval_request_id=new_req_id,
+                        run_id=run_id,
+                        action=act_type,
+                        description=desc,
+                        status="pending",
+                    )
+                    _update_run(
+                        run_id,
+                        status="needs_approval",
+                        lifecycle_status="waiting_for_approval",
+                        pending_approval=pending_info,
+                    )
+                    self._emit_event(run_id, "approval_required", "Approval Required for Manual Action", pending_info)
+                    return {
+                        "success": False,
+                        "status_code": 409,
+                        "requires_approval": True,
+                        "pending_approval": pending_info,
+                        "message": desc,
+                    }
+                # Consume single-use grant immediately upon authorized execution
+                gid = grant.get("approval_request_id")
+                run.pop("_single_use_grant", None)
+                if gid:
+                    _persistence.save_approval_request(
+                        approval_request_id=gid,
+                        run_id=run_id,
+                        action=act_type,
+                        description=f"Consumed manual action '{act_type}'",
+                        status="consumed",
+                        approved=True,
+                    )
+
+            step = int(run.get("step", 0)) + 1
+            safe_val_log = "[REDACTED]" if act_type in {"fill", "fill_field", "fill_form"} else None
+            log_action(run_id, step, f"user_manual_{act_type}", target=act_target, value=safe_val_log)
+            self._emit_event(run_id, "user_action", f"User Manual Action: {act_type}", {
+                "action_type": act_type,
+                "target": act_target,
+                "value": safe_val_log,
+            })
+
+            pre_sig = None
+            if _is_async_cap := hasattr(browser, "compute_visual_signature") and inspect.iscoroutinefunction(browser.compute_visual_signature):
+                try:
+                    pre_sig = await browser.compute_visual_signature()
+                except Exception:
+                    pre_sig = None
+
+            success = await self._dispatch_browser_action(browser, act_type, act_target, act_value, run)
+
+            await browser.wait_for_navigation(timeout_ms=2500)
+            page_structure = await browser.extract_page_structure()
+            new_url = page_structure.get("url") or (await browser.get_current_url())
+            cur_title = page_structure.get("title") or ""
+            post_sig = None
+            if _is_async_cap:
+                try:
+                    post_sig = await browser.compute_visual_signature()
+                except Exception:
+                    post_sig = None
+            visual_changed = bool(pre_sig and post_sig and pre_sig != post_sig)
+            url_changed = bool(new_url and cur_url and new_url != cur_url)
+            verified_change = bool(success and (visual_changed or url_changed or act_type in {"inspect_page", "extract_text", "extract_table", "extract_links", "extract_page_information"}))
+
+            shot = await browser.take_screenshot(name=f"{run_id}_user_act_{step}")
+            if shot:
+                _update_run(run_id, latest_screenshot_path=shot)
+            _update_run(run_id, latest_dom=page_structure, current_url=new_url, current_title=cur_title, step=step)
+
+            self._emit_event(run_id, "observe", f"DOM Updated after User {act_type}", {
+                "url": new_url,
+                "title": cur_title,
+                "interactive": page_structure.get("interactive", {}),
+                "tables_count": page_structure.get("tables_count", 0),
+                "verified_change": verified_change,
+            })
+
+            return {
+                "success": success,
+                "status_code": 200 if success else 400,
+                "action_type": act_type,
+                "target": act_target,
+                "current_url": new_url,
+                "current_title": cur_title,
+                "latest_dom": page_structure,
+                "visual_changed": visual_changed,
+                "url_changed": url_changed,
+                "verified_change": verified_change,
+            }
+
     async def manual_user_action(
         self,
         run_id: str,
         action_type: str,
         target: str,
         value: str = "",
+        actor_user_id: Optional[str] = None,
+        approval_request_id: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Allow user to directly interact with the live page DOM (User-in-the-loop intervention)."""
-        run = get_run(run_id)
-        if not run:
-            return {"success": False, "message": f"Run '{run_id}' not found."}
-
-        browser: Optional[BrowserService] = run.get("browser")
-        if not browser or not getattr(browser, "_page", None):
-            return {"success": False, "message": "Browser is not active or page is closed."}
-
-        step = run.get("step", 0) + 1
-        log_action(run_id, step, f"user_manual_{action_type}", target=target, value=value)
-        self._emit_event(run_id, "user_action", f"User Manual Action: {action_type}", {
-            "action_type": action_type,
-            "target": target,
-            "value": value,
-        })
-
-        success = await self._dispatch_browser_action(browser, action_type, target, value, run)
-
-        # Settle navigation / redirects and re-extract DOM
-        await browser.wait_for_navigation(timeout_ms=2500)
-        page_structure = await browser.extract_page_structure()
-        cur_url = page_structure.get("url") or (await browser.get_current_url())
-        cur_title = page_structure.get("title") or ""
-        shot = await browser.take_screenshot(name=f"{run_id}_user_act_{step}")
-        if shot:
-            _update_run(run_id, latest_screenshot_path=shot)
-        _update_run(run_id, latest_dom=page_structure, current_url=cur_url, current_title=cur_title, step=step)
-
-        self._emit_event(run_id, "observe", f"DOM Updated after User {action_type}", {
-            "url": cur_url,
-            "title": cur_title,
-            "interactive": page_structure.get("interactive", {}),
-            "tables_count": page_structure.get("tables_count", 0),
-        })
-
-        return {
-            "success": success,
-            "action_type": action_type,
-            "target": target,
-            "current_url": cur_url,
-            "current_title": cur_title,
-            "latest_dom": page_structure,
-        }
+        """Delegate manual browser interactions strictly through the unified validated execution gateway."""
+        return await self.execute_validated_action(
+            run_id,
+            action_type,
+            target,
+            value,
+            source="manual",
+            actor_user_id=actor_user_id,
+            approval_request_id=approval_request_id,
+        )
 
     async def event_generator(self, run_id: str) -> AsyncGenerator[str, None]:
         """Server-Sent Events generator streaming live events for a task."""

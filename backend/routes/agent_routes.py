@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 
 from schemas.agent_schema import (
     AgentExecuteRequest,
@@ -19,6 +19,7 @@ from schemas.agent_schema import (
     AgentLogsResponse,
     ActionLogEntry,
 )
+from services.auth_service import assert_task_owner, require_auth
 from services.task_manager import TaskManager, TERMINAL_STATES, get_run
 
 logger = logging.getLogger(__name__)
@@ -32,17 +33,16 @@ _manager = TaskManager()
     status_code=status.HTTP_202_ACCEPTED,
     summary="Start the AI agent workflow for a run",
 )
-async def execute_agent(body: AgentExecuteRequest, background_tasks: BackgroundTasks):
+async def execute_agent(
+    body: AgentExecuteRequest,
+    background_tasks: BackgroundTasks,
+    current_user: dict = Depends(require_auth),
+):
     """
     Starts the full agent workflow asynchronously.
     Use GET /api/agent/status/{run_id} to poll progress.
     """
-    run = get_run(body.run_id)
-    if not run:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Run '{body.run_id}' not found. Call /api/task/start first.",
-        )
+    run = assert_task_owner(get_run(body.run_id), current_user, body.run_id)
     if run.get("status") == "running":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -54,7 +54,7 @@ async def execute_agent(body: AgentExecuteRequest, background_tasks: BackgroundT
             detail=f"Run is already finished ({run.get('status')}) and cannot be re-executed.",
         )
 
-    background_tasks.add_task(_manager.execute, body.run_id)
+    background_tasks.add_task(_manager.spawn_execute, body.run_id)
 
     return {
         "run_id": body.run_id,
@@ -68,13 +68,8 @@ async def execute_agent(body: AgentExecuteRequest, background_tasks: BackgroundT
     response_model=AgentStatusResponse,
     summary="Get agent execution status",
 )
-async def agent_status(run_id: str):
-    status_data = _manager.get_status(run_id)
-    if status_data is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Run '{run_id}' not found.",
-        )
+async def agent_status(run_id: str, current_user: dict = Depends(require_auth)):
+    status_data = assert_task_owner(_manager.get_status(run_id), current_user, run_id)
     return AgentStatusResponse(
         run_id=run_id,
         status=status_data.get("status", "unknown"),
@@ -91,7 +86,8 @@ async def agent_status(run_id: str):
     response_model=AgentLogsResponse,
     summary="Get action log for a run",
 )
-async def agent_logs(run_id: str):
+async def agent_logs(run_id: str, current_user: dict = Depends(require_auth)):
+    assert_task_owner(get_run(run_id), current_user, run_id)
     logs = _manager.get_logs(run_id)
     entries = [ActionLogEntry(**entry) for entry in logs if "step" in entry and "action" in entry]
     return AgentLogsResponse(run_id=run_id, entries=entries, count=len(entries))

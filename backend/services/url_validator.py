@@ -282,6 +282,16 @@ class URLValidator:
             return result
 
         # Cross-domain redirect:
+        # 0. Never allow a public website to redirect to loopback/private/local services (even in dev mode)
+        if not self._is_local_or_private_ip(orig_host) and self._is_local_or_private_ip(redir_host):
+            return URLValidationResult(
+                status="blocked",
+                reason=f"Cross-domain redirect from public host '{orig_host}' to local/private host '{redir_host}' is blocked.",
+                url=redirect_url,
+                domain=redir_host,
+                is_trusted=False,
+            )
+
         # 1. If original host is a trusted portal (e.g. college portal) redirecting to an untrusted host -> block
         if self._is_trusted_domain(orig_host) and not self._is_trusted_domain(redir_host):
             return URLValidationResult(
@@ -379,8 +389,8 @@ class URLValidator:
                 continue
         if not resolved_ips:
             return False
-        return all(
-            ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified
+        return any(
+            ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified or ip.is_multicast
             for ip in resolved_ips
         )
 

@@ -19,8 +19,10 @@ import os
 import re
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urljoin, urlparse
 
 from config import settings
+from config.security_config import SecurityConfig
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +41,9 @@ class BrowserService:
         self._context = None
         self._navigation_history: list[str] = []
         self._element_registry: dict[str, dict[str, Any]] = {}
+        self._last_blocked_navigation: Optional[str] = None
+        self._redirect_hops: int = 0
+        self._current_nav_origin: str = ""
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -67,7 +72,128 @@ class BrowserService:
         )
         self._page = await self._context.new_page()
         self._page.set_default_timeout(settings.BROWSER_TIMEOUT_MS)
+        await self._context.route("**/*", self._security_route_handler)
         logger.info("Browser started (headless=%s)", settings.BROWSER_HEADLESS)
+
+    async def _security_route_handler(self, route) -> None:
+        """
+        Pre-request destination enforcement for top-level documents, iframes,
+        server-side 3xx redirects, XHR/fetch/websocket, and unsafe subresources.
+        Prevents Playwright from contacting prohibited hosts BEFORE request dispatch.
+        """
+        from services.url_validator import URLValidator
+
+        req = route.request
+        req_url = req.url or ""
+        url_lower = req_url.lower()
+        rtype = (req.resource_type or "").lower()
+
+        if url_lower.startswith(("about:blank", "about:srcdoc")):
+            await route.continue_()
+            return
+
+        validator = URLValidator()
+
+        # 1. Document and iframe navigations (strict scheme + SSRF + pre-redirect check)
+        if rtype in {"document", "frame", "iframe"}:
+            if not (url_lower.startswith("http://") or url_lower.startswith("https://")):
+                self._last_blocked_navigation = f"Blocked {rtype} scheme: {req_url[:80]}"
+                await route.abort("blockedbyclient")
+                return
+
+            pre_res = validator.validate(req_url)
+            if pre_res.status == "blocked":
+                self._last_blocked_navigation = pre_res.reason
+                await route.abort("blockedbyclient")
+                return
+
+            origin_url = self._current_nav_origin or (self._page.url if self._page else "")
+            if origin_url and origin_url.lower().startswith(("http://", "https://")):
+                origin_check = validator.validate_redirect(origin_url, req_url)
+                if origin_check.status == "blocked":
+                    self._last_blocked_navigation = origin_check.reason
+                    await route.abort("blockedbyclient")
+                    return
+
+            # Fetch without auto-following redirects so 3xx targets are validated before Chromium connects
+            try:
+                resp = await route.fetch(max_redirects=0)
+            except Exception:
+                try:
+                    await route.abort("failed")
+                except Exception:
+                    pass
+                return
+
+            if 300 <= resp.status < 400:
+                headers_lower = {k.lower(): v for k, v in (resp.headers or {}).items()}
+                loc = headers_lower.get("location")
+                if loc:
+                    next_url = urljoin(req_url, loc)
+                    self._redirect_hops += 1
+                    if self._redirect_hops > SecurityConfig.MAX_REDIRECTS:
+                        self._last_blocked_navigation = (
+                            f"Redirect limit exceeded ({self._redirect_hops} > {SecurityConfig.MAX_REDIRECTS})."
+                        )
+                        await route.abort("blockedbyclient")
+                        return
+                    hop_check = validator.validate_redirect(req_url, next_url)
+                    if hop_check.status == "blocked":
+                        self._last_blocked_navigation = hop_check.reason
+                        await route.abort("blockedbyclient")
+                        return
+            else:
+                self._redirect_hops = 0
+                self._current_nav_origin = req_url
+
+            try:
+                await route.fulfill(response=resp)
+            except Exception:
+                try:
+                    await route.abort("failed")
+                except Exception:
+                    pass
+            return
+
+        # 2. Active network subresources (fetch, XHR, websocket, eventsource)
+        if rtype in {"xhr", "fetch", "websocket", "eventsource"}:
+            check_url = req_url
+            if url_lower.startswith("ws://"):
+                check_url = "http://" + req_url[5:]
+            elif url_lower.startswith("wss://"):
+                check_url = "https://" + req_url[6:]
+            if check_url.lower().startswith(("http://", "https://")):
+                sub_res = validator.validate(check_url)
+                if sub_res.status == "blocked":
+                    await route.abort("blockedbyclient")
+                    return
+                origin_url = self._page.url if self._page else ""
+                if origin_url and origin_url.lower().startswith(("http://", "https://")):
+                    if validator.validate_redirect(origin_url, check_url).status == "blocked":
+                        await route.abort("blockedbyclient")
+                        return
+            elif not url_lower.startswith("blob:"):
+                await route.abort("blockedbyclient")
+                return
+            await route.continue_()
+            return
+
+        # 3. Passive subresources: block unsafe schemes, blocklisted hosts, and literal private IPs from public pages
+        if url_lower.startswith(("http://", "https://")):
+            host = (urlparse(req_url).hostname or "").lower()
+            if host and validator._is_blocked_domain(host):
+                await route.abort("blockedbyclient")
+                return
+            origin_url = self._page.url if self._page else ""
+            origin_host = (urlparse(origin_url).hostname or "").lower() if origin_url.lower().startswith(("http://", "https://")) else ""
+            if origin_host and not validator._is_local_or_private_ip(origin_host) and validator._is_local_or_private_ip(host):
+                await route.abort("blockedbyclient")
+                return
+        elif not url_lower.startswith(("data:image/", "data:font/", "data:text/css", "blob:")):
+            await route.abort("blockedbyclient")
+            return
+
+        await route.continue_()
 
     async def close(self) -> None:
         """Cleanly close all Playwright resources."""
@@ -187,15 +313,26 @@ class BrowserService:
         if pre_check.status == "blocked":
             raise BrowserServiceError(f"Navigation blocked by URL security policy: {pre_check.reason}")
 
+        self._last_blocked_navigation = None
+        self._redirect_hops = 0
+        self._current_nav_origin = url_clean
         try:
             try:
                 response = await self._page.goto(url_clean, wait_until="domcontentloaded")
             except Exception as nav_err:
+                if self._last_blocked_navigation:
+                    raise BrowserServiceError(
+                        f"Navigation blocked before connecting to prohibited destination: {self._last_blocked_navigation}"
+                    ) from nav_err
                 if "timeout" in str(nav_err).lower():
                     logger.warning("Navigation domcontentloaded timed out on %s; retrying with commit.", url_clean)
                     response = await self._page.goto(url_clean, wait_until="commit", timeout=min(settings.BROWSER_TIMEOUT_MS, 20000))
                 else:
                     raise
+            if self._last_blocked_navigation:
+                raise BrowserServiceError(
+                    f"Navigation blocked before connecting to prohibited destination: {self._last_blocked_navigation}"
+                )
             # Wait briefly for client-side JavaScript redirect or network to settle
             try:
                 await self._page.wait_for_load_state("networkidle", timeout=3000)
@@ -1086,10 +1223,12 @@ class BrowserService:
             for split_idx in (len(words) - 1, 1):
                 ctx_phrase = " ".join(words[:split_idx])
                 btn_txt = " ".join(words[split_idx:])
+                ctx_escaped = ctx_phrase.replace("'", "\\'")
                 try:
                     container_loc = self._page.locator(
-                        f"dialog:has-text('{ctx_phrase}'), section:has-text('{ctx_phrase}'), article:has-text('{ctx_phrase}'), "
-                        f"tr:has-text('{ctx_phrase}'), li:has-text('{ctx_phrase}'), div:has-text('{ctx_phrase}')"
+                        f"dialog:has-text('{ctx_escaped}'), section:has-text('{ctx_escaped}'), article:has-text('{ctx_escaped}'), "
+                        f"tr:has-text('{ctx_escaped}'), li:has-text('{ctx_escaped}'), div:has-text('{ctx_escaped}'), "
+                        f"[aria-label*='{ctx_escaped}' i]"
                     ).last
                     if await container_loc.count() > 0:
                         btn = container_loc.locator(f"button, a, [role='button'], [data-agent-id], :text('{btn_txt}')").filter(
@@ -1210,11 +1349,24 @@ class BrowserService:
             logger.debug("Scroll failed (%s): %s", d, exc)
             return False
 
-    async def press_key(self, key: str = "Enter") -> bool:
-        """Press a keyboard key such as Enter, Escape, Tab, or PageDown."""
+    async def press_key(self, key: str = "Enter", target: Optional[str] = None) -> bool:
+        """Press a keyboard key such as Enter, Escape, Tab, or PageDown (optionally focusing target first)."""
         self._require_page()
         try:
             key_name = (key or "Enter").strip()
+            if target and re.match(r"^elem_\d+$", target.strip()):
+                loc = await self._locate_agent_id(target.strip())
+                if loc is not None:
+                    try:
+                        await loc.press(key_name, timeout=3000)
+                        try:
+                            await self._page.wait_for_load_state("domcontentloaded", timeout=3500)
+                        except Exception:
+                            pass
+                        await asyncio.sleep(0.4)
+                        return True
+                    except Exception:
+                        pass
             await self._page.keyboard.press(key_name)
             try:
                 await self._page.wait_for_load_state("domcontentloaded", timeout=3500)
@@ -1292,14 +1444,13 @@ class BrowserService:
                 safe_name = "downloaded_file.pdf"
             safe_name = safe_name[:120]
 
-            root_dir = Path("downloads").resolve()
-            if task_id:
-                safe_task = re.sub(r"[^A-Za-z0-9_-]", "", str(task_id))[:64] or "shared"
-                downloads_dir = (root_dir / safe_task).resolve()
-            else:
-                downloads_dir = root_dir
+            root_dir = Path(getattr(settings, "DOWNLOADS_DIRECTORY", "downloads")).resolve()
+            if not task_id or not re.match(r"^[A-Za-z0-9_-]{1,64}$", str(task_id)):
+                raise BrowserServiceError("A valid task_id is required for isolated file downloads.")
+            safe_task = str(task_id)
+            downloads_dir = (root_dir / safe_task).resolve()
 
-            if downloads_dir != root_dir and root_dir not in downloads_dir.parents:
+            if downloads_dir.parent != root_dir or downloads_dir.is_symlink():
                 raise BrowserServiceError("Unsafe download directory blocked.")
 
             downloads_dir.mkdir(parents=True, exist_ok=True)
@@ -1313,15 +1464,26 @@ class BrowserService:
                     candidate = (downloads_dir / f"{stem}_{counter}{suffix}").resolve()
                     counter += 1
 
-            if candidate.parent != downloads_dir:
+            if candidate.parent != downloads_dir or candidate.is_symlink():
                 raise BrowserServiceError("Download path traversal detected and blocked.")
 
+            # Save strictly into the canonical per-task directory; never register Playwright temp paths
             try:
                 await download.save_as(str(candidate))
-                final_path = str(candidate)
-            except Exception:
-                temp_path = await download.path()
-                final_path = str(temp_path) if temp_path else ""
+            except Exception as save_err:
+                logger.error("Failed to save download into task directory '%s': %s", downloads_dir, save_err)
+                try:
+                    if candidate.exists():
+                        candidate.unlink()
+                except Exception:
+                    pass
+                return None
+
+            resolved_candidate = candidate.resolve()
+            if resolved_candidate.parent != downloads_dir or resolved_candidate.is_symlink():
+                logger.error("Post-save symlink or path escape rejected for '%s'", link_text)
+                return None
+            final_path = str(resolved_candidate)
 
             if not final_path or not os.path.isfile(final_path):
                 logger.error("Download failed: saved file missing for '%s'", link_text)
@@ -1344,11 +1506,18 @@ class BrowserService:
             return None
 
     async def verify_element_present(self, text_or_label: str) -> bool:
-        """Check if expected text or element is visible on the current page."""
+        """Check if expected text or element is actually VISIBLE on the current page."""
         self._require_page()
         try:
             loc = self._page.get_by_text(re.compile(re.escape(text_or_label), re.I))
-            return (await loc.count()) > 0
+            count = await loc.count()
+            for i in range(min(count, 20)):
+                try:
+                    if await loc.nth(i).is_visible():
+                        return True
+                except Exception:
+                    continue
+            return False
         except Exception:
             return False
 
@@ -1368,8 +1537,12 @@ class BrowserService:
         try:
             log_dir = Path(settings.LOG_DIRECTORY)
             log_dir.mkdir(parents=True, exist_ok=True)
-            filename = f"screenshot_{name or int(asyncio.get_event_loop().time())}.png"
-            dest = log_dir / filename
+            raw_name = str(name or int(asyncio.get_event_loop().time()))
+            safe_name_part = re.sub(r"[^A-Za-z0-9_-]", "_", raw_name)[:80] or "capture"
+            filename = f"screenshot_{safe_name_part}.png"
+            dest = (log_dir / filename).resolve()
+            if log_dir.resolve() not in dest.parents:
+                return None
             masks = await self._screenshot_masks()
             await self._page.screenshot(
                 path=str(dest),
@@ -1378,6 +1551,24 @@ class BrowserService:
                 animations="disabled",
                 mask=masks if masks else None,
             )
+            # Prune oldest screenshots for the same run prefix to cap disk usage
+            try:
+                parts = safe_name_part.split("_")
+                prefix = "_".join(parts[:2]) if len(parts) >= 2 and parts[0] in {"jv", "cp", "run"} else parts[0]
+                if len(prefix) >= 4:
+                    max_shots = max(3, int(getattr(settings, "MAX_SCREENSHOTS_PER_RUN", 20)))
+                    existing = sorted(
+                        log_dir.glob(f"screenshot_{prefix}_*.png"),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+                    for stale in existing[max_shots:]:
+                        try:
+                            stale.unlink()
+                        except Exception:
+                            pass
+            except Exception:
+                pass
             return str(dest)
         except Exception as exc:
             logger.warning("Screenshot capture failed: %s", exc)

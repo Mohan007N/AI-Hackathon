@@ -25,7 +25,10 @@ from services.url_validator import URLValidator
 from utils.action_logger import log_action, read_logs
 from utils.security_rules import SECURITY_RULES
 
-client = TestClient(app)
+from tests.conftest import get_or_create_test_user
+
+_TEST_USER, _TEST_TOKEN = get_or_create_test_user()
+client = TestClient(app, headers={"Authorization": f"Bearer {_TEST_TOKEN}"})
 
 
 # ── Req 1: python-multipart Installed and Functional ──────────────────────────
@@ -85,6 +88,7 @@ def test_req_05_endpoint_unification():
     _set_run(run_id, {
         "run_id": run_id,
         "task_id": run_id,
+        "owner_id": _TEST_USER["user_id"],
         "status": "needs_approval",
         "pending_approval": {"approval_request_id": "appr_123", "action": "pay_fee", "reason": "Fee payment"},
         "_approval_event": asyncio.Event(),
@@ -101,9 +105,11 @@ def test_req_05_endpoint_unification():
     assert resp.status_code == 200
     data = resp.json()
     assert data["frontend_approved"] is True
-    # TaskManager run must have recorded approval decision
+    # Fail closed when official confirm.py is unavailable (unified through TaskManager)
+    assert data["official_confirmed"] is False
+    assert data["final_decision"] == "denied"
     run = get_run(run_id)
-    assert run["_approval_decision"] is True
+    assert run["_approval_decision"] is False
 
 
 # ── Req 6: Advance Approval Prevention ────────────────────────────────────────
@@ -340,20 +346,30 @@ def test_req_20_35_evidence_based_verification(tmp_path):
     assert good_match is True
     assert "CS101" in reason
 
-    # 3. Download requires nonzero disk file
-    test_pdf = tmp_path / "exam_pass.pdf"
+    # 3. Download requires nonzero disk file inside canonical downloads directory
+    from config import settings
+    dl_dir = Path(settings.DOWNLOADS_DIRECTORY).resolve() / "jv_test_req20"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    test_pdf = dl_dir / "exam_pass.pdf"
     test_pdf.write_bytes(b"%PDF-1.4 test ticket")
-    dl_ok, dl_reason = manager._verify_success_intent(
-        intent="download_hall_ticket",
-        goal="Download hall ticket",
-        task_request="Download hall ticket",
-        final_text="Downloaded",
-        page_structure={},
-        downloaded_files=[{"filename": "exam_pass.pdf", "size_bytes": test_pdf.stat().st_size, "path": str(test_pdf)}],
-        actions_history=[],
-    )
-    assert dl_ok is True
-    assert f"{test_pdf.stat().st_size} bytes" in dl_reason
+    try:
+        dl_ok, dl_reason = manager._verify_success_intent(
+            intent="download_hall_ticket",
+            goal="Download hall ticket",
+            task_request="Download hall ticket",
+            final_text="Downloaded",
+            page_structure={},
+            downloaded_files=[{"filename": "exam_pass.pdf", "size_bytes": test_pdf.stat().st_size, "path": str(test_pdf)}],
+            actions_history=[],
+        )
+        assert dl_ok is True
+        assert f"{test_pdf.stat().st_size} bytes" in dl_reason
+    finally:
+        test_pdf.unlink(missing_ok=True)
+        try:
+            dl_dir.rmdir()
+        except OSError:
+            pass
 
 
 # ── Req 21: Action History Context to LLM ─────────────────────────────────────
@@ -448,6 +464,7 @@ def test_req_33_download_artifact_isolation():
     _set_run(run_id, {
         "run_id": run_id,
         "task_id": run_id,
+        "owner_id": _TEST_USER["user_id"],
         "status": "completed",
         "downloaded_files": [{"filename": "legitimate_ticket.pdf", "path": ""}],
     })

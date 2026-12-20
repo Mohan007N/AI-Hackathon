@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 
 from schemas.report_schema import ReportResponse, ReportSubmitResponse
+from services.auth_service import assert_task_owner, require_auth
 from services.report_service import ReportService
 from services.task_manager import get_run
 
@@ -26,13 +27,8 @@ _report_service = ReportService()
     response_model=ReportResponse,
     summary="Get the final task report for a run",
 )
-async def get_report(run_id: str):
-    run = get_run(run_id)
-    if not run:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Run '{run_id}' not found.",
-        )
+async def get_report(run_id: str, current_user: dict = Depends(require_auth)):
+    run = assert_task_owner(get_run(run_id), current_user, run_id)
 
     report = await _report_service.build_report(
         run_id=run_id,
@@ -54,13 +50,8 @@ async def get_report(run_id: str):
     response_model=ReportSubmitResponse,
     summary="Submit final report to organizer portal",
 )
-async def submit_report(run_id: str):
-    run = get_run(run_id)
-    if not run:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Run '{run_id}' not found.",
-        )
+async def submit_report(run_id: str, current_user: dict = Depends(require_auth)):
+    run = assert_task_owner(get_run(run_id), current_user, run_id)
 
     result_status = run.get("result_status") or run.get("status", "not_done")
     if result_status not in {"done", "not_done"}:

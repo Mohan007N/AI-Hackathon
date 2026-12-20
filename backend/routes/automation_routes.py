@@ -14,16 +14,22 @@ Endpoints:
 from __future__ import annotations
 
 import asyncio
+import html
 import io
 import logging
 import os
+import re
+from pathlib import Path
 from typing import Any, Optional
 from pydantic import BaseModel, Field
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Response, status
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response, status
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
+from config import settings
+from services.auth_service import assert_task_owner, require_auth
 from services.task_manager import TaskManager, get_run
 from utils.action_logger import log_action
+from utils.redaction import redact_sensitive
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/automation", tags=["JARVIS Automation Bridge"])
@@ -58,9 +64,10 @@ class AutomationApprovalRequest(BaseModel):
 
 
 class UserActionRequest(BaseModel):
-    action_type: str = "click"  # "click" | "fill_form" | "navigate"
+    action_type: str = "click"  # "click" | "fill_form" | "navigate" | etc.
     target: str                 # element_id (elem_1) or semantic label / text / URL
     value: Optional[str] = ""
+    approval_request_id: Optional[str] = None
 
 
 class AutomationResumeRequest(BaseModel):
@@ -99,6 +106,7 @@ class AutomationStatusResponse(BaseModel):
     prompt: Optional[str] = None
     goal: Optional[str] = None
     verified: bool = False
+    verification_evidence: Optional[str] = None
     verification_details: Optional[str] = None
     steps: list[str] = Field(default_factory=list)
     last_decision: Optional[dict[str, Any]] = None
@@ -121,11 +129,15 @@ class AutomationExecuteResponse(BaseModel):
     status_code=status.HTTP_201_CREATED,
     summary="Start an autonomous agent task session",
 )
-async def start_automation_task(body: AutomationStartRequest, background_tasks: BackgroundTasks):
+async def start_automation_task(
+    body: AutomationStartRequest,
+    background_tasks: BackgroundTasks,
+    current_user: dict = Depends(require_auth),
+):
     """
-    Validates inputs, initializes TaskManager session, and kicks off
-    the autonomous Observe-Reason-Act-Verify browser agent in the background.
-    Returns session task_id immediately so frontend can enter live Agent Workspace.
+    Validates inputs, initializes TaskManager session bound to the authenticated user,
+    and kicks off the autonomous browser agent in the background.
+    Client-supplied approval booleans are intentionally ignored.
     """
     effective_url = (body.portalUrl or body.url or "").strip()
     effective_prompt = (body.instruction or body.prompt or "").strip()
@@ -141,7 +153,8 @@ async def start_automation_task(body: AutomationStartRequest, background_tasks: 
         instruction=effective_prompt,
         username=body.username or "",
         password=body.password or "",
-        user_approved=bool(body.userApproved),
+        user_approved=False,
+        owner_id=current_user["user_id"],
     )
 
     if not session.get("allowed", False):
@@ -153,9 +166,9 @@ async def start_automation_task(body: AutomationStartRequest, background_tasks: 
             reason=session.get("reason"),
         )
 
-    # Launch autonomous agent loop asynchronously in background
+    # Launch autonomous agent loop as a detached event-loop task via BackgroundTasks
     task_id = session["task_id"]
-    background_tasks.add_task(_manager.execute, task_id)
+    background_tasks.add_task(_manager.spawn_execute, task_id)
 
     return AutomationStartResponse(
         task_id=task_id,
@@ -170,9 +183,9 @@ async def start_automation_task(body: AutomationStartRequest, background_tasks: 
     "/history",
     summary="List persistent sanitized task execution history and reports",
 )
-async def list_automation_history(limit: int = 100):
+async def list_automation_history(limit: int = 100, current_user: dict = Depends(require_auth)):
     safe_limit = max(1, min(limit, 500))
-    return {"tasks": _manager.list_history(limit=safe_limit)}
+    return {"tasks": _manager.list_history(limit=safe_limit, owner_id=current_user["user_id"])}
 
 
 # ── 2. Get Live Status ────────────────────────────────────────────────────────
@@ -182,13 +195,8 @@ async def list_automation_history(limit: int = 100):
     response_model=AutomationStatusResponse,
     summary="Get current status, DOM structure, and step log for a task",
 )
-async def get_task_status(task_id: str):
-    run = _manager.get_status(task_id)
-    if not run:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Task '{task_id}' not found.",
-        )
+async def get_task_status(task_id: str, current_user: dict = Depends(require_auth)):
+    run = assert_task_owner(_manager.get_status(task_id), current_user, task_id)
 
     has_shot = bool(run.get("latest_screenshot_path") and os.path.exists(run["latest_screenshot_path"])) or (run.get("browser") is not None)
     subgoals_list = run.get("subgoals", []) or (run.get("plan", {}).get("subgoals", []) if isinstance(run.get("plan"), dict) else [])
@@ -220,14 +228,15 @@ async def get_task_status(task_id: str):
         recovery_actions=run.get("recovery_actions", []),
         visited_urls=list(run.get("visited_urls") or run.get("_visited_urls") or []),
         final_report=run.get("final_report") or _manager.build_detailed_report(task_id),
-        events=run.get("events", [])[-50:],  # return latest 50 events
+        events=redact_sensitive(run.get("events", [])[-50:]),  # return latest 50 redacted events
         has_screenshot=has_shot,
         started_at=run.get("started_at"),
         updated_at=run.get("updated_at"),
         prompt=run.get("task_request"),
         goal=run.get("plan", {}).get("goal") if isinstance(run.get("plan"), dict) else None,
-        verified=bool(run.get("result_status") == "done"),
-        verification_details=run.get("result_summary"),
+        verified=bool(run.get("verified", False)),
+        verification_evidence=run.get("verification_evidence"),
+        verification_details=run.get("verification_evidence") or run.get("result_summary"),
         steps=[e.get("title", "") for e in run.get("events", []) if isinstance(e, dict) and e.get("title")],
         last_decision=run.get("last_decision"),
     )
@@ -239,13 +248,8 @@ async def get_task_status(task_id: str):
     "/{task_id}/events",
     summary="Live SSE event stream of agent actions, DOM observations, and results",
 )
-async def get_task_events_stream(task_id: str):
-    run = _manager.get_status(task_id)
-    if not run:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Task '{task_id}' not found.",
-        )
+async def get_task_events_stream(task_id: str, current_user: dict = Depends(require_auth)):
+    assert_task_owner(_manager.get_status(task_id), current_user, task_id)
 
     return StreamingResponse(
         _manager.event_generator(task_id),
@@ -264,13 +268,8 @@ async def get_task_events_stream(task_id: str):
     "/{task_id}/screenshot",
     summary="Get the latest real Playwright browser screenshot",
 )
-async def get_task_screenshot(task_id: str):
-    run = _manager.get_status(task_id)
-    if not run:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Task '{task_id}' not found.",
-        )
+async def get_task_screenshot(task_id: str, current_user: dict = Depends(require_auth)):
+    assert_task_owner(_manager.get_status(task_id), current_user, task_id)
 
     data = await _manager.get_screenshot_bytes(task_id)
     if not data:
@@ -296,13 +295,12 @@ async def get_task_screenshot(task_id: str):
     "/{task_id}/approve",
     summary="Approve or deny alias for live agent workspace",
 )
-async def respond_to_approval(task_id: str, body: AutomationApprovalRequest):
-    run = _manager.get_status(task_id)
-    if not run:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Task '{task_id}' not found.",
-        )
+async def respond_to_approval(
+    task_id: str,
+    body: AutomationApprovalRequest,
+    current_user: dict = Depends(require_auth),
+):
+    assert_task_owner(_manager.get_status(task_id), current_user, task_id)
 
     res = _manager.request_approval_decision(
         task_id,
@@ -325,45 +323,70 @@ async def respond_to_approval(task_id: str, body: AutomationApprovalRequest):
     "/{task_id}/dom",
     summary="Get full structured DOM elements, tables, and interactive controls for user inspection",
 )
-async def get_task_dom(task_id: str):
-    run = _manager.get_status(task_id)
-    if not run:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Task '{task_id}' not found.",
-        )
-    return run.get("latest_dom", {})
+async def get_task_dom(task_id: str, current_user: dict = Depends(require_auth)):
+    run = assert_task_owner(_manager.get_status(task_id), current_user, task_id)
+    return redact_sensitive(run.get("latest_dom", {}))
 
 
 @router.get(
     "/{task_id}/html",
-    summary="Get live HTML content of the page for user preview",
+    summary="Get sanitized escaped HTML source snapshot of the current page (never executable)",
 )
-async def get_task_html(task_id: str):
-    run = _manager.get_status(task_id)
-    if not run:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Task '{task_id}' not found.")
+async def get_task_html(task_id: str, current_user: dict = Depends(require_auth)):
+    run = assert_task_owner(_manager.get_status(task_id), current_user, task_id)
     live_run = get_run(task_id)
     browser = live_run.get("browser") if live_run else None
+    raw_content = ""
     if browser and getattr(browser, "_page", None):
         try:
-            content = await browser._page.content()
-            return Response(content=content, media_type="text/html")
+            raw_content = await browser._page.content()
         except Exception:
-            pass
-    text = run.get("latest_dom", {}).get("text_snippet", "")
-    return Response(content=f"<!DOCTYPE html><html><body><pre>{text}</pre></body></html>", media_type="text/html")
+            raw_content = ""
+    if not raw_content:
+        raw_content = str((run.get("latest_dom") or {}).get("text_snippet") or "")
+    redacted_source = str(redact_sensitive(raw_content[:200_000]))
+    escaped_source = html.escape(redacted_source)
+    return JSONResponse(
+        content={
+            "task_id": task_id,
+            "url": run.get("current_url") or run.get("website_url") or "",
+            "title": run.get("current_title") or "",
+            "content_type": "text/plain",
+            "html_text": redacted_source,
+            "html_escaped": escaped_source,
+            "truncated": len(raw_content) > 200_000,
+        },
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox; default-src 'none'",
+        },
+    )
 
 
 @router.post(
     "/{task_id}/act",
-    summary="User manual action intervention on the live page DOM",
+    summary="User manual action intervention via the unified validated execution gateway",
 )
-async def user_act_on_dom(task_id: str, body: UserActionRequest):
-    run = _manager.get_status(task_id)
-    if not run:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Task '{task_id}' not found.")
-    res = await _manager.manual_user_action(task_id, body.action_type, body.target, body.value or "")
+async def user_act_on_dom(
+    task_id: str,
+    body: UserActionRequest,
+    current_user: dict = Depends(require_auth),
+):
+    assert_task_owner(_manager.get_status(task_id), current_user, task_id)
+    res = await _manager.manual_user_action(
+        task_id,
+        body.action_type,
+        body.target,
+        body.value or "",
+        actor_user_id=current_user["user_id"],
+        approval_request_id=body.approval_request_id,
+    )
+    if not res.get("success", False):
+        status_code = int(res.get("status_code") or status.HTTP_400_BAD_REQUEST)
+        raise HTTPException(
+            status_code=status_code,
+            detail=res.get("message", "Manual action rejected."),
+        )
     return res
 
 
@@ -373,13 +396,8 @@ async def user_act_on_dom(task_id: str, body: UserActionRequest):
     "/{task_id}/stop",
     summary="Stop a running agent task and clean up browser session",
 )
-async def stop_task(task_id: str):
-    run = _manager.get_status(task_id)
-    if not run:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Task '{task_id}' not found.",
-        )
+async def stop_task(task_id: str, current_user: dict = Depends(require_auth)):
+    assert_task_owner(_manager.get_status(task_id), current_user, task_id)
 
     res = _manager.stop_task(task_id)
     return res
@@ -389,7 +407,8 @@ async def stop_task(task_id: str):
     "/{task_id}/pause",
     summary="Pause an active agent task at the next safe step boundary while preserving browser session",
 )
-async def pause_task_endpoint(task_id: str):
+async def pause_task_endpoint(task_id: str, current_user: dict = Depends(require_auth)):
+    assert_task_owner(_manager.get_status(task_id), current_user, task_id)
     res = _manager.pause_task(task_id)
     if not res.get("success"):
         raise HTTPException(
@@ -403,7 +422,12 @@ async def pause_task_endpoint(task_id: str):
     "/{task_id}/resume",
     summary="Resume a paused or manual-intervention task after verifying page/session state",
 )
-async def resume_task_endpoint(task_id: str, body: Optional[AutomationResumeRequest] = None):
+async def resume_task_endpoint(
+    task_id: str,
+    body: Optional[AutomationResumeRequest] = None,
+    current_user: dict = Depends(require_auth),
+):
+    assert_task_owner(_manager.get_status(task_id), current_user, task_id)
     req = body or AutomationResumeRequest()
     res = _manager.resume_task(
         task_id,
@@ -422,8 +446,13 @@ async def resume_task_endpoint(task_id: str, body: Optional[AutomationResumeRequ
     "/{task_id}/retry",
     summary="Create and start a fresh safe retry task for a finished run (no credential reuse or approval bypass)",
 )
-async def retry_task_endpoint(task_id: str, background_tasks: BackgroundTasks):
-    res = await _manager.retry_safe_task(task_id)
+async def retry_task_endpoint(
+    task_id: str,
+    background_tasks: BackgroundTasks,
+    current_user: dict = Depends(require_auth),
+):
+    assert_task_owner(_manager.get_status(task_id), current_user, task_id)
+    res = await _manager.retry_safe_task(task_id, owner_id=current_user["user_id"])
     if not res.get("success"):
         raise HTTPException(
             status_code=int(res.get("status_code") or status.HTTP_400_BAD_REQUEST),
@@ -431,7 +460,7 @@ async def retry_task_endpoint(task_id: str, background_tasks: BackgroundTasks):
         )
     new_tid = res.get("task_id")
     if res.get("allowed") and new_tid:
-        background_tasks.add_task(_manager.execute, new_tid)
+        background_tasks.add_task(_manager.spawn_execute, new_tid)
     return res
 
 
@@ -439,7 +468,12 @@ async def retry_task_endpoint(task_id: str, background_tasks: BackgroundTasks):
     "/{task_id}/report",
     summary="Get truthful structured task execution report as JSON or Markdown",
 )
-async def get_task_report_endpoint(task_id: str, format: str = "json"):
+async def get_task_report_endpoint(
+    task_id: str,
+    format: str = "json",
+    current_user: dict = Depends(require_auth),
+):
+    assert_task_owner(_manager.get_status(task_id), current_user, task_id)
     report = _manager.build_detailed_report(task_id)
     if not report:
         raise HTTPException(
@@ -462,17 +496,29 @@ async def get_task_report_endpoint(task_id: str, format: str = "json"):
     "/{task_id}/download/{filename}",
     summary="Download a file retrieved by the agent during the task",
 )
-async def download_task_artifact(task_id: str, filename: str):
-    # Verify task ownership and isolate downloads per task (Requirement 33)
-    run = _manager.get_status(task_id)
-    if not run:
+async def download_task_artifact(
+    task_id: str,
+    filename: str,
+    current_user: dict = Depends(require_auth),
+):
+    # Strictly verify task ownership and canonical per-task downloads/<task_id>/ directory
+    if not re.match(r"^[A-Za-z0-9_-]{1,64}$", task_id):
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Task '{task_id}' not found.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid task identifier.",
         )
 
+    run = assert_task_owner(_manager.get_status(task_id), current_user, task_id)
+
     safe_name = os.path.basename(filename)
-    if not safe_name or safe_name != filename or ".." in filename or "/" in filename or "\\" in filename:
+    if (
+        not safe_name
+        or safe_name != filename
+        or "\x00" in filename
+        or ".." in filename
+        or "/" in filename
+        or "\\" in filename
+    ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid filename or path traversal detected.",
@@ -481,8 +527,14 @@ async def download_task_artifact(task_id: str, filename: str):
     # Verify that the file was actually downloaded and registered by THIS task
     downloaded = run.get("downloaded_files", [])
     task_file_entry = next(
-        (f for f in downloaded if f.get("filename") == safe_name or (f.get("path") and os.path.basename(f["path"]) == safe_name)),
-        None
+        (
+            f for f in downloaded
+            if isinstance(f, dict) and (
+                f.get("filename") == safe_name
+                or (f.get("path") and os.path.basename(str(f["path"])) == safe_name)
+            )
+        ),
+        None,
     )
     if not task_file_entry:
         raise HTTPException(
@@ -490,20 +542,32 @@ async def download_task_artifact(task_id: str, filename: str):
             detail=f"Artifact '{safe_name}' does not belong to task '{task_id}'.",
         )
 
-    # Resolve allowed file paths strictly
-    verified_path = task_file_entry.get("path")
-    if verified_path and os.path.exists(verified_path) and os.path.isfile(verified_path):
-        return FileResponse(verified_path, filename=safe_name, media_type="application/octet-stream")
+    downloads_root = Path(getattr(settings, "DOWNLOADS_DIRECTORY", "downloads")).resolve()
+    task_dir = (downloads_root / task_id).resolve()
+    if task_dir.parent != downloads_root or task_dir.is_symlink():
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid task artifact directory.")
 
-    # Fallback to standard download folders if path was relative
-    for folder in ["downloads", "downloaded_files"]:
-        candidate = os.path.join(os.getcwd(), folder, safe_name)
-        if os.path.exists(candidate) and os.path.isfile(candidate):
-            return FileResponse(candidate, filename=safe_name, media_type="application/octet-stream")
+    candidate = (task_dir / safe_name).resolve()
+    if candidate.parent != task_dir or candidate.is_symlink() or (task_dir / safe_name).is_symlink():
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Artifact path escapes task directory.")
+
+    # If run state recorded a path, it must resolve strictly to this canonical file (no temp/shared fallback)
+    recorded_path = task_file_entry.get("path")
+    if recorded_path:
+        if Path(str(recorded_path)).is_symlink() or Path(str(recorded_path)).resolve() != candidate:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Recorded artifact path outside canonical task directory.")
+
+    if candidate.is_file() and candidate.stat().st_size > 0:
+        return FileResponse(
+            str(candidate),
+            filename=safe_name,
+            media_type="application/octet-stream",
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
 
     raise HTTPException(
         status_code=status.HTTP_404_NOT_FOUND,
-        detail=f"Artifact '{safe_name}' not found on disk.",
+        detail=f"Artifact '{safe_name}' not found in task directory.",
     )
 
 
@@ -514,10 +578,13 @@ async def download_task_artifact(task_id: str, filename: str):
     response_model=AutomationExecuteResponse,
     summary="Synchronous execution endpoint for backward compatibility",
 )
-async def execute_dashboard_task(body: AutomationStartRequest):
+async def execute_dashboard_task(
+    body: AutomationStartRequest,
+    current_user: dict = Depends(require_auth),
+):
     """
     Synchronous bridge for existing tests and CLI callers.
-    Calls TaskManager, waits for completion, and returns structured summary.
+    Requires authentication; client-supplied approval booleans cannot bypass review.
     """
     effective_url = (body.portalUrl or body.url or "").strip()
     effective_prompt = (body.instruction or body.prompt or "").strip()
@@ -535,7 +602,8 @@ async def execute_dashboard_task(body: AutomationStartRequest):
         instruction=effective_prompt,
         username=body.username or "",
         password=body.password or "",
-        user_approved=bool(body.userApproved),
+        user_approved=False,
+        owner_id=current_user["user_id"],
     )
 
     task_id = session["task_id"]

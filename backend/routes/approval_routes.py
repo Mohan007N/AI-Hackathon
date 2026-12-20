@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 
 from schemas.approval_schema import ApprovalRespondRequest, ApprovalRespondResponse
 from services.approval_service import ApprovalService
+from services.auth_service import assert_task_owner, require_auth
 from services.task_manager import TaskManager, get_run
 from utils.action_logger import log_action
 
@@ -32,17 +33,20 @@ _manager = TaskManager()
     response_model=ApprovalRespondResponse,
     summary="Submit frontend approval response for an irreversible action",
 )
-async def approval_respond(body: ApprovalRespondRequest):
+async def approval_respond(
+    body: ApprovalRespondRequest,
+    current_user: dict = Depends(require_auth),
+):
     """
-    Records the student's frontend approval/denial.
-    Then calls the official confirm.py function as the binding gate.
-    Returns the final decision and resumes the TaskManager session.
+    Records the user's frontend approval/denial after verifying ownership and pending approval.
+    Calls official confirm.py as the binding gate and fails closed if confirm.py is unavailable.
     """
-    run = get_run(body.run_id)
-    if not run:
+    run = assert_task_owner(get_run(body.run_id), current_user, body.run_id)
+
+    if not run.get("pending_approval"):
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Run '{body.run_id}' not found.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"No active approval is currently pending for run '{body.run_id}'.",
         )
 
     # Log frontend decision (never executes action itself)
@@ -52,7 +56,7 @@ async def approval_respond(body: ApprovalRespondRequest):
         "frontend_approval_received",
         target=body.action_description,
         value=body.approved,
-        reason=body.student_comment or "Student responded via UI",
+        reason=body.student_comment or "User responded via UI",
     )
 
     if not body.approved:
@@ -61,19 +65,21 @@ async def approval_respond(body: ApprovalRespondRequest):
             run.get("step", 0) + 2,
             "action_denied_by_student",
             target=body.action_description,
-            reason="Student denied via frontend",
+            reason="User denied via frontend",
         )
-        _manager.request_approval_decision(body.run_id, False, "Student denied via frontend")
+        res = _manager.request_approval_decision(body.run_id, False, "User denied via frontend")
+        if not res.get("success", False):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=res.get("message", "Could not process denial."))
         return ApprovalRespondResponse(
             run_id=body.run_id,
             action_description=body.action_description,
             frontend_approved=False,
             official_confirmed=None,
             final_decision="denied",
-            message="Action denied by student via frontend interface.",
+            message="Action denied via frontend interface.",
         )
 
-    # Student approved via frontend — still must call official confirm.py
+    # User approved via frontend — still must call official confirm.py (fail closed if unavailable)
     portal_url = run.get("portal_url", "")
     confirm_result = await _approval.request_confirmation(
         body.action_description,
@@ -82,10 +88,10 @@ async def approval_respond(body: ApprovalRespondRequest):
     )
 
     if confirm_result.get("source") == "official_confirm":
-        official_confirmed = confirm_result["approved"]
+        official_confirmed = bool(confirm_result.get("approved", False))
     else:
-        # If confirm.py is missing (e.g. testing or standalone UI mode), rely on student's UI response
-        official_confirmed = True
+        # Fail closed when official confirm.py is unavailable — frontend approval alone cannot authorize
+        official_confirmed = False
 
     log_action(
         body.run_id,
@@ -96,11 +102,13 @@ async def approval_respond(body: ApprovalRespondRequest):
         reason=confirm_result.get("message"),
     )
 
-    _manager.request_approval_decision(
+    res = _manager.request_approval_decision(
         body.run_id,
         official_confirmed,
         confirm_result.get("message", "Official confirmation recorded"),
     )
+    if not res.get("success", False):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=res.get("message", "Could not process approval."))
 
     final_decision = "approved" if official_confirmed else "denied"
     return ApprovalRespondResponse(

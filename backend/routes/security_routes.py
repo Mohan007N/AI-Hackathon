@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Depends, HTTPException, status
 
 from schemas.security_schema import (
     SecurityValidateRequest,
@@ -24,12 +24,11 @@ from schemas.security_schema import (
     PredictRequest,
     PredictResponse,
 )
+from services.auth_service import require_auth
 from services.security_service import SecurityService
 from services.portal_service import PortalService, PortalServiceError
 from services.task_manager import TaskManager
 from utils.action_logger import log_action
-
-from fastapi import HTTPException
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/security", tags=["Security"])
@@ -77,7 +76,7 @@ def _run_validation(
         "BEFORE any browser or AI agent execution. Never returns credentials."
     ),
 )
-async def validate_security(body: SecurityValidateRequest):
+async def validate_security(body: SecurityValidateRequest, _user: dict = Depends(require_auth)):
     result = _run_validation(
         body.website_url,
         body.username,
@@ -106,7 +105,7 @@ async def validate_security(body: SecurityValidateRequest):
     summary="Predict prompt safety using trained ML classifier",
     description="Returns risk classification (legitimate, malicious, uncertain), confidence score, and class probabilities.",
 )
-async def predict_prompt_security(body: PredictRequest):
+async def predict_prompt_security(body: PredictRequest, _user: dict = Depends(require_auth)):
     predictor = _security._get_predictor()
     if not predictor or not predictor.is_ready:
         raise HTTPException(
@@ -135,7 +134,7 @@ async def predict_prompt_security(body: PredictRequest):
         "the organizer portal run only if validation passes."
     ),
 )
-async def start_task_with_validation(body: TaskStartWithInputsRequest):
+async def start_task_with_validation(body: TaskStartWithInputsRequest, current_user: dict = Depends(require_auth)):
     """
     1. Validate URL.
     2. Validate credential presence.
@@ -170,7 +169,7 @@ async def start_task_with_validation(body: TaskStartWithInputsRequest):
 
     # ── All checks passed — start the organizer run ──────────────────────────
     try:
-        run_result = await _manager.start_task_run(body.task_id)
+        run_result = await _manager.start_task_run(body.task_id, owner_id=current_user["user_id"])
     except PortalServiceError as exc:
         logger.error("Portal error on task start: %s", exc)
         raise HTTPException(

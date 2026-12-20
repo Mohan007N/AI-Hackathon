@@ -29,9 +29,18 @@ from services.task_manager import TaskManager, get_run
 from services.llm_service import TaskPlan
 
 
+import uuid
+from tests.conftest import get_or_create_test_user
+
+
 @pytest.fixture
 def client():
-    return TestClient(app)
+    _, token = get_or_create_test_user(
+        email=f"int14_{uuid.uuid4().hex[:8]}@jarvis.local",
+        password="Int14Pass!123",
+        name="Int14 Test",
+    )
+    return TestClient(app, headers={"Authorization": f"Bearer {token}"})
 
 
 # ── Requirement 1 & 2: Task Creation & Strict URL/Prompt Separation ───────────

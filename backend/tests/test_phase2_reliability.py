@@ -224,10 +224,10 @@ async def test_real_browser_captcha_and_mfa_halt_without_bypass(local_portal, mo
 # ── Phase 5: Real Downloads, Collision, 0-Byte Rejection & Traversal Defense ──
 
 @pytest.mark.asyncio
-async def test_real_browser_download_isolation_collision_empty_and_traversal(local_portal, monkeypatch, test_client):
+async def test_real_browser_download_isolation_collision_empty_and_traversal(local_portal, monkeypatch, test_client, test_user):
     monkeypatch.setattr(settings, "BROWSER_HEADLESS", True)
     run_id = f"jv_dl_{uuid.uuid4().hex[:8]}"
-    dl_dir = Path("downloads") / run_id
+    dl_dir = Path(settings.DOWNLOADS_DIRECTORY).resolve() / run_id
     if dl_dir.exists():
         shutil.rmtree(dl_dir, ignore_errors=True)
 
@@ -261,9 +261,9 @@ async def test_real_browser_download_isolation_collision_empty_and_traversal(loc
         assert ".." not in resolved_trav.name
 
         # 5. API download isolation across tasks
-        _set_run(run_id, {"run_id": run_id, "task_id": run_id, "status": "completed", "downloaded_files": [d1]})
+        _set_run(run_id, {"run_id": run_id, "task_id": run_id, "owner_id": test_user["user_id"], "status": "completed", "downloaded_files": [d1]})
         other_id = f"jv_other_{uuid.uuid4().hex[:8]}"
-        _set_run(other_id, {"run_id": other_id, "task_id": other_id, "status": "completed", "downloaded_files": []})
+        _set_run(other_id, {"run_id": other_id, "task_id": other_id, "owner_id": test_user["user_id"], "status": "completed", "downloaded_files": []})
 
         resp_own = test_client.get(f"/api/automation/{run_id}/download/{d1['filename']}")
         assert resp_own.status_code == 200 and resp_own.content.startswith(b"%PDF-")
@@ -382,7 +382,7 @@ async def test_real_browser_hidden_css_and_aria_prompt_injection_blocked(local_p
     assert any(ev.get("type") == "security_halt" for ev in result.get("events", []))
 
 
-def test_dns_rebinding_ssrf_and_terminal_agent_reexecution_blocked(monkeypatch, test_client):
+def test_dns_rebinding_ssrf_and_terminal_agent_reexecution_blocked(monkeypatch, test_client, test_user):
     validator = URLValidator()
     # Simulate external domain resolving to private internal IP 10.0.0.5 (DNS rebinding attack)
     monkeypatch.setattr(
@@ -396,7 +396,7 @@ def test_dns_rebinding_ssrf_and_terminal_agent_reexecution_blocked(monkeypatch, 
 
     # Terminal run cannot be re-executed via /api/agent/execute
     term_id = f"jv_done_{uuid.uuid4().hex[:8]}"
-    _set_run(term_id, {"run_id": term_id, "task_id": term_id, "status": "completed", "result_status": "done"})
+    _set_run(term_id, {"run_id": term_id, "task_id": term_id, "owner_id": test_user["user_id"], "status": "completed", "result_status": "done"})
     resp = test_client.post("/api/agent/execute", json={"run_id": term_id})
     assert resp.status_code == 409
 

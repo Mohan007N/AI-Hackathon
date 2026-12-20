@@ -35,7 +35,10 @@ from services.llm_service import LLMService, LLMServiceError
 from services.security_service import SecurityService
 from schemas.agent_schema import TaskPlan, StepActionDecision, SubGoal
 
-client = TestClient(app)
+from tests.conftest import get_or_create_test_user
+
+_TEST_USER, _TEST_TOKEN = get_or_create_test_user()
+client = TestClient(app, headers={"Authorization": f"Bearer {_TEST_TOKEN}"})
 
 
 # ── Test 1: Login & Authentication Detection ──────────────────────────────────
@@ -160,17 +163,22 @@ async def test_06_table_extraction():
 @pytest.mark.asyncio
 async def test_07_file_downloads():
     """Verify real file download creates file on disk with nonzero byte size."""
+    import shutil
+    from config import settings
+    dl_dir = Path(settings.DOWNLOADS_DIRECTORY).resolve() / "test_dl_07"
+    shutil.rmtree(dl_dir, ignore_errors=True)
     browser = BrowserService()
     await browser.start()
     try:
         await browser.navigate("http://localhost:8000/test-portal/dashboard")
-        result = await browser.download_file("Download Hall Ticket")
+        result = await browser.download_file("Download Hall Ticket", task_id="test_dl_07")
         assert result is not None
         assert result["filename"] == "hall_ticket.pdf"
         assert result["size_bytes"] > 0
         assert os.path.exists(result["path"])
     finally:
         await browser.close()
+        shutil.rmtree(dl_dir, ignore_errors=True)
 
 
 # ── Test 8: SPA Navigation (Client-Side Tab Switching) ─────────────────────────
@@ -245,28 +253,32 @@ async def test_12_approval_pause_and_resume():
     # Launch task in background
     task_coro = asyncio.create_task(manager.execute(task_id))
 
-    # Wait for agent loop to pause on irreversible action
-    paused = False
-    for _ in range(120):
+    # Approve pre-execution AND action-level approval pauses (client boolean cannot skip either)
+    approvals_granted = 0
+    for _ in range(160):
+        if task_coro.done():
+            break
         await asyncio.sleep(0.25)
         status_info = manager.get_status(task_id)
-        if status_info and status_info.get("status") == "needs_approval":
-            paused = True
-            break
+        if status_info and status_info.get("status") == "needs_approval" and status_info.get("pending_approval"):
+            appr_id = status_info["pending_approval"].get("approval_request_id")
+            res = manager.request_approval_decision(
+                task_id,
+                approved=True,
+                reason="User confirmed in session",
+                approval_request_id=appr_id,
+            )
+            assert res["success"] is True
+            approvals_granted += 1
+            if approvals_granted >= 2:
+                break
 
-    assert paused is True
-    status_info = manager.get_status(task_id)
-    assert status_info["status"] == "needs_approval"
-    assert status_info["pending_approval"] is not None
-
-    # Submit human approval decision to resume in same session
-    res = manager.request_approval_decision(task_id, approved=True, reason="User confirmed payment in session")
-    assert res["success"] is True
+    assert approvals_granted >= 1
 
     # Await completion
-    await task_coro
+    await asyncio.wait_for(task_coro, timeout=45)
     final_status = manager.get_status(task_id)
-    assert final_status["status"] in {"completed", "running", "done", "not_done"}
+    assert final_status["status"] in {"completed", "done", "not_done"}
 
 
 # ── Test 13: In-Session Human Approval Rejection ──────────────────────────────
@@ -295,7 +307,7 @@ async def test_13_approval_rejection():
 
     # Deny approval
     manager.request_approval_decision(task_id, approved=False, reason="Denied by student")
-    await task_coro
+    await asyncio.wait_for(task_coro, timeout=30)
 
     final_status = manager.get_status(task_id)
     assert final_status["status"] == "not_done"
@@ -321,6 +333,7 @@ def test_15_sse_events():
     _set_run(run_id, {
         "run_id": run_id,
         "task_id": run_id,
+        "owner_id": _TEST_USER["user_id"],
         "events": [{"id": 1, "type": "info", "title": "Test Event", "details": {}}],
         "status": "completed",
     })
@@ -335,22 +348,31 @@ def test_16_correct_final_status(tmp_path):
     """Verify evidence-based outcome verification produces truthful final status."""
     manager = TaskManager()
 
-    # 1. Download verification requires real file on disk with size > 0 (Requirement 20 & 35)
-    test_pdf = tmp_path / "hall_ticket.pdf"
+    # 1. Download verification requires real file on disk inside canonical downloads dir with size > 0 (Requirement 20 & 35)
+    from config import settings
+    dl_dir = Path(settings.DOWNLOADS_DIRECTORY).resolve() / "jv_test_e2e16"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    test_pdf = dl_dir / "hall_ticket.pdf"
     test_pdf.write_bytes(b"%PDF-1.4 test content 2048 bytes minimum verification")
     file_size = test_pdf.stat().st_size
-
-    ok, reason = manager._verify_success_intent(
-        intent="download_hall_ticket",
-        goal="Download hall ticket",
-        task_request="Download hall ticket",
-        final_text="Click here to download",
-        page_structure={},
-        downloaded_files=[{"filename": "hall_ticket.pdf", "size_bytes": file_size, "path": str(test_pdf)}],
-        actions_history=[],
-    )
-    assert ok is True
-    assert f"{file_size} bytes" in reason
+    try:
+        ok, reason = manager._verify_success_intent(
+            intent="download_hall_ticket",
+            goal="Download hall ticket",
+            task_request="Download hall ticket",
+            final_text="Click here to download",
+            page_structure={},
+            downloaded_files=[{"filename": "hall_ticket.pdf", "size_bytes": file_size, "path": str(test_pdf)}],
+            actions_history=[],
+        )
+        assert ok is True
+        assert f"{file_size} bytes" in reason
+    finally:
+        test_pdf.unlink(missing_ok=True)
+        try:
+            dl_dir.rmdir()
+        except OSError:
+            pass
 
     # 2. Incomplete download fails truthfully
     fail_ok, fail_reason = manager._verify_success_intent(

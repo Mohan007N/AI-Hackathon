@@ -28,7 +28,10 @@ from schemas.agent_schema import TaskPlan, StepActionDecision
 from services.approval_service import ApprovalService
 from services.security_service import SecurityService
 
-client = TestClient(app)
+from tests.conftest import get_or_create_test_user
+
+_, _TEST_TOKEN = get_or_create_test_user()
+client = TestClient(app, headers={"Authorization": f"Bearer {_TEST_TOKEN}"})
 
 
 # ── 1. Configuration & Key Concealment ─────────────────────────────────────────

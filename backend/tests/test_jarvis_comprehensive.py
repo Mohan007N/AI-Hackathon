@@ -171,19 +171,29 @@ def test_verification_rejects_hallucinated_summary_and_empty_download(tmp_path):
     )
     assert ok_empty_dl is False
 
-    # Real non-empty disk download accepted
-    pdf = tmp_path / "verified_report.pdf"
+    # Real non-empty disk download inside canonical downloads directory accepted
+    from config import settings
+    dl_dir = Path(settings.DOWNLOADS_DIRECTORY).resolve() / "jv_test_ver_dl"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    pdf = dl_dir / "verified_report.pdf"
     pdf.write_bytes(b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF")
-    ok_real_dl, _ = manager._verify_success_intent(
-        intent="download_file",
-        goal="Download report",
-        task_request="Download report",
-        final_text="Download ready",
-        page_structure={"url": "https://example.com", "title": "Docs", "elements": []},
-        downloaded_files=[{"filename": "verified_report.pdf", "size_bytes": pdf.stat().st_size, "path": str(pdf)}],
-        actions_history=[{"action": "download", "result": "success"}],
-    )
-    assert ok_real_dl is True
+    try:
+        ok_real_dl, _ = manager._verify_success_intent(
+            intent="download_file",
+            goal="Download report",
+            task_request="Download report",
+            final_text="Download ready",
+            page_structure={"url": "https://example.com", "title": "Docs", "elements": []},
+            downloaded_files=[{"filename": "verified_report.pdf", "size_bytes": pdf.stat().st_size, "path": str(pdf)}],
+            actions_history=[{"action": "download", "result": "success"}],
+        )
+        assert ok_real_dl is True
+    finally:
+        pdf.unlink(missing_ok=True)
+        try:
+            dl_dir.rmdir()
+        except OSError:
+            pass
 
 
 def test_verification_checks_search_topic_and_dropdown_state():

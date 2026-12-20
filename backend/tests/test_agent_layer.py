@@ -35,7 +35,10 @@ from services.task_manager import TaskManager, _set_run, get_run
 from services.security_service import SecurityService
 from services.approval_service import ApprovalService
 
-client = TestClient(app)
+from tests.conftest import auth_headers, get_or_create_test_user
+
+_TEST_USER, _TEST_TOKEN = get_or_create_test_user()
+client = TestClient(app, headers={"Authorization": f"Bearer {_TEST_TOKEN}"})
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -393,7 +396,11 @@ class TestAgentOrchestrationLoop:
         from schemas.agent_schema import TaskPlan, StepActionDecision
         manager = TaskManager()
 
-        real_pdf = tmp_path / "hall_ticket.pdf"
+        from pathlib import Path
+        from config import settings
+        dl_dir = Path(settings.DOWNLOADS_DIRECTORY).resolve() / "run_ticket_202"
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        real_pdf = dl_dir / "hall_ticket.pdf"
         real_pdf.write_bytes(b"%PDF-1.4\n%JARVIS Verified Hall Ticket PDF\n%%EOF")
 
         mock_browser = _make_mock_browser(
@@ -553,6 +560,7 @@ class TestAgentRoutes:
         _set_run("run_test_status", {
             "run_id": "run_test_status",
             "task_id": "p01",
+            "owner_id": _TEST_USER["user_id"],
             "status": "running",
             "step": 3,
             "current_action": "click",
@@ -577,6 +585,7 @@ class TestAgentRoutes:
         _set_run("run_test_report", {
             "run_id": "run_test_report",
             "task_id": "p01",
+            "owner_id": _TEST_USER["user_id"],
             "status": "done",
             "result_status": "done",
             "result_summary": "Task completed successfully",

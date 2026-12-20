@@ -13,7 +13,25 @@ os.environ.setdefault("PORTAL_URL", "https://college-portal.example.com")
 
 from main import app
 
-client = TestClient(app)
+import uuid
+import pytest
+from tests.conftest import get_or_create_test_user
+from services.task_manager import _runs
+
+_TEST_USER, _TEST_TOKEN = get_or_create_test_user(
+    email=f"automation_{uuid.uuid4().hex[:8]}@jarvis.local",
+    password="AutoTestPass!123",
+    name="Automation Test",
+)
+client = TestClient(app, headers={"Authorization": f"Bearer {_TEST_TOKEN}"})
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_automation_test_runs():
+    yield
+    for rid in list(_runs.keys()):
+        if _runs[rid].get("owner_id") == _TEST_USER["user_id"]:
+            _runs.pop(rid, None)
 
 
 def test_automation_execute_missing_fields():
@@ -78,17 +96,7 @@ def test_automation_execute_consequential_needs_approval():
 
 
 def test_automation_execute_consequential_with_approval(monkeypatch):
-    from routes.automation_routes import _manager
-    async def mock_execute(task_id):
-        return {
-            "task_id": task_id,
-            "status": "completed",
-            "result_status": "done",
-            "result_summary": "Elective registered successfully",
-            "events": [{"title": "Step 1", "details": {"summary": "Elective registration completed"}}],
-        }
-    monkeypatch.setattr(_manager, "execute", mock_execute)
-
+    """Client-supplied userApproved=True must NOT bypass server-side approval gates."""
     resp = client.post("/api/automation/execute", json={
         "url": "https://college-portal.example.com",
         "username": "student123",
@@ -98,7 +106,8 @@ def test_automation_execute_consequential_with_approval(monkeypatch):
     })
     assert resp.status_code == 200
     data = resp.json()
-    assert data["status"] == "completed"
+    assert data["status"] == "needs_approval"
+    assert "approval" in data["summary"].lower()
 
 
 def test_automation_execute_drbexams_hall_ticket(monkeypatch):

@@ -64,17 +64,43 @@ class Settings:
 
     # ── Task Execution & Persistence ──────────────────────────────────────────
     MAX_STEPS: int = int(os.getenv("MAX_STEPS", "25"))
+    MAX_CONCURRENT_TASKS_PER_USER: int = int(os.getenv("MAX_CONCURRENT_TASKS_PER_USER", "3"))
+    TASK_DEADLINE_SECONDS: int = int(os.getenv("TASK_DEADLINE_SECONDS", "600"))
+    MAX_EVENTS_PER_RUN: int = int(os.getenv("MAX_EVENTS_PER_RUN", "500"))
+    MAX_SCREENSHOTS_PER_RUN: int = int(os.getenv("MAX_SCREENSHOTS_PER_RUN", "20"))
     APPROVAL_TIMEOUT_SECONDS: int = int(os.getenv("APPROVAL_TIMEOUT_SECONDS", "300"))
+    APPROVAL_CONFIRM_TIMEOUT_SECONDS: int = int(os.getenv("APPROVAL_CONFIRM_TIMEOUT_SECONDS", "30"))
     MANUAL_AUTH_TIMEOUT_SECONDS: int = int(os.getenv("MANUAL_AUTH_TIMEOUT_SECONDS", "300"))
+    DOWNLOADS_DIRECTORY: str = os.getenv(
+        "DOWNLOADS_DIRECTORY",
+        str(Path(__file__).parent.parent / "downloads"),
+    )
     DATABASE_PATH: str = os.getenv(
         "DATABASE_PATH",
         str(Path(__file__).parent.parent / "data" / "tasks.db"),
     )
 
-    # ── App & Server ──────────────────────────────────────────────────────────
+    # ── App, Auth & Server ────────────────────────────────────────────────────
     APP_ENV: str = os.getenv("APP_ENV", "development")
+    HOST: str = os.getenv("HOST", "0.0.0.0" if _is_cloud else "127.0.0.1")
     PORT: int = int(os.getenv("PORT", "8000"))
     DEBUG: bool = os.getenv("DEBUG", "false").lower() in ("true", "1", "yes")
+    SESSION_TTL_HOURS: int = int(os.getenv("SESSION_TTL_HOURS", "24"))
+    COOKIE_SECURE: bool = os.getenv(
+        "COOKIE_SECURE",
+        "true" if (os.getenv("APP_ENV", "development").lower() == "production" or _is_cloud) else "false",
+    ).lower() in ("true", "1", "yes")
+    COOKIE_SAMESITE: str = os.getenv(
+        "COOKIE_SAMESITE",
+        "none" if (os.getenv("APP_ENV", "development").lower() == "production" or _is_cloud) else "lax",
+    ).lower()
+    CORS_ALLOW_VERCEL_PREVIEW: bool = os.getenv("CORS_ALLOW_VERCEL_PREVIEW", "false").lower() in (
+        "true", "1", "yes"
+    )
+    ENABLE_TEST_PORTAL: bool = os.getenv(
+        "ENABLE_TEST_PORTAL",
+        "false" if os.getenv("APP_ENV", "development").lower() == "production" else "true",
+    ).lower() in ("true", "1", "yes")
 
     def validate(self) -> list[str]:
         """Return list of validation warnings for missing critical config."""
